@@ -1,0 +1,158 @@
+/**
+ * Standalone regression suite for `memory-manage` (mvp-3) — zero host dependencies.
+ * Verifies:
+ *   1. Zero-dep SQLite runtime init (openStandaloneMemory)
+ *   2. Deterministic Block(Q<->A) lifecycle (pending -> paired -> regen A1/A2 -> branch switch)
+ *   3. Tier 3 cold details (save, detail_meta receipt, readBlockDetail with [非实时], physical deletion)
+ *   4. L0 Working Memory checkpoints + pinnedNotes protection
+ *   5. L1 User Profile facts (sourceBlockId exact grounding + export/import idempotency)
+ *   6. Unified orchestrateCrossSessionRecall (L1 + Stage 0 hybrid recall)
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import {
+  computeSessionBlocks,
+  exportAllProfileFacts,
+  getBlock,
+  hybridSearchChunks,
+  importProfileFacts,
+  indexDetailMetaSlice,
+  listBlockDetails,
+  openStandaloneMemory,
+  orchestrateCrossSessionRecall,
+  readBlockDetail,
+  saveBlockDetail,
+  saveMemoryCheckpoint,
+  upsertProfileFact,
+} from '../dist/index.js';
+
+test('standalone memory-manage: full 4-tier write, recall, export/import & privacy cleanup', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'memory-manage-standalone-'));
+  const mem = openStandaloneMemory({ dataDir: tmpDir });
+  try {
+    // 1. Block(Q<->A) lifecycle + regeneration + branch switching
+    const s1 = mem.createSession({ title: 'Audio Studio Setup' });
+    const u1 = mem.addNode(s1.id, {
+      parentId: null,
+      role: 'user',
+      content: 'My studio main mic is Shure SM7B with Cloudlifter CL-1 preamp STANDALONE_MARKER_11.',
+    });
+    const a1 = mem.addNode(s1.id, {
+      parentId: u1.id,
+      role: 'assistant',
+      content: 'Great dynamic mic choice; pair it with a heavy-duty boom arm.',
+    });
+    const a2 = mem.addNode(s1.id, {
+      parentId: u1.id,
+      role: 'assistant',
+      content: 'Regenerated answer: SM7B weighs ~765g so use a sturdy boom arm.',
+    });
+    const projA2 = computeSessionBlocks(mem.getSession(s1.id));
+    assert.equal(projA2.blocks.length, 2, 'Regenerated A1/A2 must form two independent Blocks');
+    assert.equal(projA2.nodeToBlockId.get(u1.id), a2.id);
+
+    mem.setLeaf(s1.id, a1.id);
+    assert.equal(getBlock(a1.id)?.isActive, true);
+    assert.equal(getBlock(a2.id)?.isActive, false);
+
+    // 2. Tier 3 cold detail + compact detail_meta receipt + [非实时] lazy read
+    const s2 = mem.createSession({ title: 'Order Audit' });
+    const u2 = mem.addNode(s2.id, {
+      parentId: null,
+      role: 'user',
+      content: 'Query failed orders via postgres MCP.',
+    });
+    const a2o = mem.addNode(s2.id, {
+      parentId: u2.id,
+      role: 'assistant',
+      content: 'Checked postgres via MCP and found 1 failed order.',
+    });
+    const dm = saveBlockDetail({
+      sessionId: s2.id,
+      blockId: a2o.id,
+      nodeId: a2o.id,
+      kind: 'mcp_tool',
+      toolName: 'mcp_postgres__query_orders',
+      title: 'failed orders snapshot',
+      payload: { rows: [{ order_id: 'ORD_77889', secret: 'COLD_DETAIL_TOKEN_99' }] },
+      sourceCreatedAt: a2o.createdAt,
+    });
+    indexDetailMetaSlice({
+      sessionId: s2.id,
+      blockId: a2o.id,
+      nodeId: a2o.id,
+      title: s2.title,
+      sourceCreatedAt: a2o.createdAt,
+      content: '[深度工具回执] mcp_postgres__query_orders (ORD_77889)',
+    });
+    assert.equal(listBlockDetails(a2o.id).length, 1);
+    const loaded = readBlockDetail(dm.id, { focus: 'ORD_77889' });
+    assert.ok(loaded);
+    assert.match(loaded.text, /COLD_DETAIL_TOKEN_99/);
+    assert.match(loaded.text, /历史外部细节快照.*非实时/);
+
+    // 3. FTS5 search hits detail_meta slice & carries deterministic blockId
+    const sr = await hybridSearchChunks('ORD_77889', { limit: 5 });
+    assert.ok(sr.hits.some((h) => h.sessionId === s2.id && h.blockId === a2o.id && h.sliceType === 'detail_meta'));
+
+    // 4. L0 Working Memory checkpoint preserves pinnedNotes
+    const cp = saveMemoryCheckpoint({
+      sessionId: s1.id,
+      watermarkNodeId: a1.id,
+      trigger: 'manual',
+      memory: {
+        goal: 'Build podcast desk',
+        constraints: ['Quiet fanless setup'],
+        verifiedFacts: ['Uses Shure SM7B'],
+        exclusions: [],
+        openQuestions: [],
+        rollingSummary: 'Discussed studio mic.',
+        pinnedNotes: ['Always answer concisely'],
+      },
+    });
+    assert.equal(cp.memory.pinnedNotes[0], 'Always answer concisely');
+
+    // 5. L1 User Profile with sourceBlockId + export/import idempotency
+    await upsertProfileFact({
+      category: 'equipment',
+      fact: 'Main studio microphone is Shure SM7B',
+      sourceSessionId: s1.id,
+      sourceBlockId: a1.id,
+      pinned: false,
+    });
+    await upsertProfileFact({
+      category: 'constraint',
+      fact: 'Always keep responses concise',
+      pinned: true,
+    });
+    const exported = exportAllProfileFacts();
+    assert.equal(exported.length, 2);
+    const dupImp = importProfileFacts(exported, new Set([s1.id, s2.id]));
+    assert.equal(dupImp.imported, 0);
+    assert.equal(dupImp.skipped, 2);
+
+    // 6. Unified orchestrateCrossSessionRecall combines L1 + L2 grounding + Stage 0
+    const s3 = mem.createSession({ title: 'New Question' });
+    const rec = await orchestrateCrossSessionRecall({
+      query: 'Which boom arm fits my Shure SM7B microphone and what happened to ORD_77889?',
+      sessionId: s3.id,
+      recall: true,
+    });
+    assert.match(rec.recallBlock, /Shure SM7B/);
+    assert.match(rec.recallBlock, /STANDALONE_MARKER_11/);
+    assert.match(rec.recallBlock, /ORD_77889/);
+
+    // 7. Physical privacy cleanup on session delete
+    const detDir = path.join(mem.detailsDir, s2.id);
+    assert.ok(fs.existsSync(detDir));
+    mem.deleteSession(s2.id);
+    assert.equal(fs.existsSync(detDir), false, 'Deleting session must remove physical details/<sid>/ directory');
+  } finally {
+    mem.close();
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

@@ -1,0 +1,34 @@
+{
+  "name": "memory-manage",
+  "version": "0.3.0",
+  "description": "Zero-runtime-dependency 4-tier long-term memory engine for LLM agents: Working Memory (L0) + Isolated User Profile (L1) + Deterministic Block(Q<->A) (L2) + External Cold Details (L3) + Hybrid FTS5/Int8 Vector/Reranker + Pure Librarian.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./*": {
+      "types": "./dist/*.d.ts",
+      "import": "./dist/*.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^6.0.0"
+  }
+}
