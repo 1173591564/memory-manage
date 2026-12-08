@@ -18,6 +18,7 @@ import { vectorSlab } from './vector-slab.js';
 import { formatWorkingMemoryForPrompt, hasMemoryContent, listSessionCheckpoints, onMemoryChange } from './memory.js';
 import { exportSessions, getSession, onSessionChange, onSessionDrop, pathOf } from './host.js';
 import {
+  backfillDetailFts,
   removeNodeDetails,
   removeSessionDetails,
   saveBlockDetail,
@@ -656,6 +657,12 @@ export function backfillSearchIndex({ forceRebuild = false }: { forceRebuild?: b
       indexedChunks += indexSurfaceSlice(sf);
     }
   });
+
+  try {
+    backfillDetailFts({ forceRebuild });
+  } catch (err) {
+    console.warn('[search-index] 回填 detail_fts 跳过：', errorMessage(err));
+  }
 
   if (embeddingConfigured()) scheduleVectorBackfill();
   return {

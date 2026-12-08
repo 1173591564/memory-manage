@@ -21,9 +21,16 @@ import {
   runVectorBackfillPass,
   saveBlockDetail,
 } from '../../dist/index.js';
+import {
+  diffPrunedTrees,
+  extractMainAreaLandmarks,
+  groundActionWithTree,
+  parseBidLookup,
+  pruneAccessibilityTree,
+} from './a11y-processor.mjs';
 
-export const INGEST_SCHEMA_VERSION = 'lme-v2-mvp3-baseline-v1';
-const MAX_EPISODE_DETAIL_CHARS = 118_000;
+export const INGEST_SCHEMA_VERSION = 'lme-v2-mvp3-gitdiff-v2';
+const MAX_EPISODE_DETAIL_CHARS = 122_000;
 
 export function extractPageTitle(a11yTree, fallbackUrl = '') {
   const s = String(a11yTree || '');
@@ -113,68 +120,147 @@ export function groupStatesIntoEpisodes(states, maxStepsPerEpisode = 12) {
 }
 
 /**
- * Build a lossless deduplicated cold payload for an episode (keeping unique a11y trees within the 128K detail cap).
+ * Build a Git-style cold payload for an episode:
+ *   - `base_snapshot`: pruned initial clean page (full structure & states preserved for abstention/verification)
+ *   - `step_diffs[]`: every subsequent step's grounded action + `+NEW` / `~CHANGED` diff (zero dropped steps!)
+ *   - `delta_summary`: compact state-transition summary fed to `detail_fts.delta_tok` (4x BM25 boost) & L2 Block
  */
 export function buildEpisodeColdPayload(traj, ep) {
-  const uniqueSnapshots = [];
-  let lastTree = null;
-  for (const st of ep.states) {
-    const tree = String(st.accessibility_tree || '');
-    const stepNum = st.step ?? st._idx;
-    if (tree && tree === lastTree && uniqueSnapshots.length > 0) {
-      const tail = uniqueSnapshots[uniqueSnapshots.length - 1];
-      tail.steps.push(stepNum);
-      if (st.action) tail.actions.push(`step ${stepNum}: ${st.action}`);
+  const states = ep.states || [];
+  let baseIdx = states.findIndex((st) => String(st._prunedTree || '').trim().length > 0);
+  if (baseIdx < 0) baseIdx = 0;
+
+  const baseSt = states[baseIdx] || {};
+  const basePruned = String(baseSt._prunedTree || '').trim();
+  const baseStep = baseSt.step ?? baseSt._idx ?? 0;
+
+  const baseSnapshot = {
+    steps: [baseStep],
+    url: baseSt.url || ep.url,
+    grounded_action: baseSt._groundedAction?.text || '',
+    thought: String(baseSt.thought || '').replace(/\s+/g, ' ').trim().slice(0, 420),
+    pruned_tree: basePruned,
+  };
+
+  const stepDiffs = [];
+  const deltaSummaryLines = [];
+  let prevPruned = basePruned;
+  let droppedSteps = 0;
+
+  for (let i = baseIdx + 1; i < states.length; i += 1) {
+    const st = states[i] || {};
+    const curPruned = String(st._prunedTree || '').trim();
+    const stepNum = st.step ?? st._idx ?? i;
+    const actObj = st._groundedAction || { text: String(st.action || '').trim(), isNoop: false };
+    const thought = String(st.thought || '').replace(/\s+/g, ' ').trim().slice(0, 360);
+
+    if (!curPruned || curPruned === prevPruned) {
+      if (!actObj.text || actObj.isNoop) {
+        if (stepDiffs.length) stepDiffs[stepDiffs.length - 1].steps.push(stepNum);
+        else baseSnapshot.steps.push(stepNum);
+        continue;
+      }
+      stepDiffs.push({
+        step: stepNum,
+        steps: [stepNum],
+        grounded_action: actObj.text,
+        thought,
+        changed: [],
+        added: [],
+        removed_count: 0,
+        highlight: '',
+      });
       continue;
     }
-    lastTree = tree;
-    uniqueSnapshots.push({
-      steps: [stepNum],
-      url: st.url || ep.url,
-      actions: st.action ? [`step ${stepNum}: ${st.action}`] : [],
-      thought: String(st.thought || '').slice(0, 600),
-      accessibility_tree: tree,
-    });
-  }
 
-  // Fit within MAX_EPISODE_DETAIL_CHARS: keep first + last + richest snapshots if an episode is huge
-  const serializedLen = (snaps) =>
-    snaps.reduce((acc, s) => acc + s.accessibility_tree.length + 220, 0);
-  let kept = uniqueSnapshots;
-  if (serializedLen(kept) > MAX_EPISODE_DETAIL_CHARS && kept.length > 1) {
-    const first = kept[0];
-    const last = kept[kept.length - 1];
-    const middle = kept.slice(1, -1).sort((a, b) => b.accessibility_tree.length - a.accessibility_tree.length);
-    const chosen = [first, last];
-    let budget = MAX_EPISODE_DETAIL_CHARS - serializedLen(chosen);
-    for (const snap of middle) {
-      const cost = snap.accessibility_tree.length + 220;
-      if (cost <= budget) {
-        chosen.push(snap);
-        budget -= cost;
-      }
+    const diff = diffPrunedTrees(prevPruned, curPruned);
+    prevPruned = curPruned;
+
+    if (!diff.hasChange && (!actObj.text || actObj.isNoop)) {
+      if (stepDiffs.length) stepDiffs[stepDiffs.length - 1].steps.push(stepNum);
+      else baseSnapshot.steps.push(stepNum);
+      continue;
     }
-    chosen.sort((a, b) => a.steps[0] - b.steps[0]);
-    kept = chosen;
+
+    const entry = diff.isMajorReload
+      ? {
+          step: stepNum,
+          steps: [stepNum],
+          url: st.url || ep.url,
+          grounded_action: actObj.text,
+          thought,
+          full_snapshot: curPruned,
+          highlight: diff.compactHighlight || `major view update (${curPruned.split('\n').length} lines)`,
+        }
+      : {
+          step: stepNum,
+          steps: [stepNum],
+          grounded_action: actObj.text,
+          thought,
+          changed: diff.changedLines,
+          added: diff.addedLines,
+          removed_count: diff.removedCount,
+          highlight: diff.compactHighlight,
+        };
+    stepDiffs.push(entry);
+
+    if (entry.highlight) {
+      const actPart = actObj.text && !actObj.isNoop ? actObj.text : 'update';
+      deltaSummaryLines.push(`s${stepNum} ${actPart} -> ${entry.highlight}`);
+    }
   }
 
-  return {
+  let deltaSummary = deltaSummaryLines.join('\n');
+  if (deltaSummary.length > 3200) deltaSummary = `${deltaSummary.slice(0, 3199)}…`;
+
+  const payload = {
+    format: 'git_a11y_v2',
     trajectory_id: traj.id,
     domain: traj.domain,
     environment: traj.environment,
     outcome: traj.outcome,
     page_title: ep.pageTitle,
     url: ep.url,
-    step_range: `${ep.states[0]?.step ?? ep.states[0]?._idx}-${ep.states[ep.states.length - 1]?.step ?? ep.states[ep.states.length - 1]?._idx}`,
-    snapshots: kept,
+    step_range: `${states[0]?.step ?? states[0]?._idx ?? 0}-${states[states.length - 1]?.step ?? states[states.length - 1]?._idx ?? 0}`,
+    delta_summary: deltaSummary,
+    base_snapshot: baseSnapshot,
+    step_diffs: stepDiffs,
   };
+
+  // Enforce 122K budget by trimming ONLY oversized base_snapshot.pruned_tree (NEVER drop step_diffs)
+  const rawLen = JSON.stringify(payload).length;
+  if (rawLen > MAX_EPISODE_DETAIL_CHARS && baseSnapshot.pruned_tree.length > 4000) {
+    const excess = rawLen - MAX_EPISODE_DETAIL_CHARS + 512;
+    const keepLen = Math.max(3000, baseSnapshot.pruned_tree.length - excess);
+    const head = Math.floor(keepLen * 0.65);
+    const tail = Math.max(600, keepLen - head - 32);
+    baseSnapshot.pruned_tree = `${baseSnapshot.pruned_tree.slice(0, head)}\n[... base snapshot trimmed to preserve all step diffs ...]\n${baseSnapshot.pruned_tree.slice(-tail)}`;
+  }
+
+  return { payload, deltaSummaryLines, droppedSteps };
 }
 
 /**
  * Ingest one trajectory into an already-open standalone `memory-manage` instance.
  */
 export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
-  const states = Array.isArray(traj.states) ? traj.states : [];
+  const rawStates = Array.isArray(traj.states) ? traj.states : [];
+  // Pre-build bid lookup maps across the FULL trajectory so cross-episode step 0 actions resolve against states[i-1]
+  const bidMaps = rawStates.map((st) => parseBidLookup(st?.accessibility_tree || ''));
+  let rawTreeChars = 0;
+  const states = rawStates.map((st, i) => {
+    const rawTree = String(st?.accessibility_tree || '');
+    rawTreeChars += rawTree.length;
+    const prevMap = i > 0 ? bidMaps[i - 1] : null;
+    const curMap = bidMaps[i];
+    return {
+      ...st,
+      _groundedAction: groundActionWithTree(st?.action || '', prevMap, curMap),
+      _prunedTree: pruneAccessibilityTree(rawTree),
+      _rawTreeLen: rawTree.length,
+    };
+  });
+
   const firstGoalLine = String(traj.goal || 'Untitled task')
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -189,7 +275,7 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
     createdAt: baseTimestampMs,
   });
 
-  // Turn 0: Trajectory overview block (goal + visited page index + outcome)
+  // Turn 0: Trajectory overview block (goal + visited page roadmap + outcome + final grounded action)
   const u0 = mem.addNode(s.id, {
     id: `${traj.id}-u0`,
     parentId: null,
@@ -210,6 +296,9 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
     })
     .join('\n');
   const lastState = states[states.length - 1];
+  const lastMsgState = [...states].reverse().find(
+    (st) => st._groundedAction?.fn === 'send_msg_to_user' || st._groundedAction?.fn === 'report_infeasible',
+  );
   const a0 = mem.addNode(s.id, {
     id: `${traj.id}-a0`,
     parentId: u0.id,
@@ -217,7 +306,10 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
     content: [
       `Outcome: ${traj.outcome} (${states.length} steps across ${episodes.length} page episodes)`,
       `Visited pages:\n${pageRoadmap}`,
-      lastState?.action ? `Final action: ${lastState.action}` : '',
+      lastMsgState?._groundedAction?.text ? `Final message: ${lastMsgState._groundedAction.text}` : '',
+      lastState?._groundedAction?.text && lastState !== lastMsgState
+        ? `Final action: ${lastState._groundedAction.text}`
+        : '',
       lastState?.thought ? `Final thought: ${String(lastState.thought).trim().slice(0, 500)}` : '',
     ]
       .filter(Boolean)
@@ -227,30 +319,50 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
 
   let parentId = a0.id;
   let detailCount = 0;
+  let droppedSteps = 0;
+  let storedDetailBytes = 0;
 
-  // Turn 1..K: Per-page episode blocks + L3 cold accessibility_tree snapshots
+  // Turn 1..K: State-Transition Episode Blocks (L2) + Git-Style Pruned/Diff Cold Archive (L3)
   for (const ep of episodes) {
     const turnTs = baseTimestampMs + ep.episodeIndex * 10;
     const stepA = ep.states[0]?.step ?? ep.states[0]?._idx;
     const stepB = ep.states[ep.states.length - 1]?.step ?? ep.states[ep.states.length - 1]?._idx;
-    const actions = ep.states
-      .map((st) => (st.action ? `s${st.step ?? st._idx}: ${st.action}` : null))
-      .filter(Boolean);
-    const thoughts = ep.states
+
+    const groundedActions = ep.states
       .map((st) => {
-        const th = String(st.thought || '').replace(/\s+/g, ' ').trim();
-        return th ? `s${st.step ?? st._idx}: ${th}` : null;
+        const ga = st._groundedAction;
+        if (!ga || !ga.text || ga.isNoop) return null;
+        return `s${st.step ?? st._idx}: ${ga.text}`;
       })
       .filter(Boolean);
 
-    // Aggregate UI landmarks across the episode (first + last state capture both before/after dropdowns/dialogs)
+    const seenThoughts = new Set();
+    const thoughts = [];
+    for (const st of ep.states) {
+      const th = String(st.thought || '').replace(/\s+/g, ' ').trim();
+      if (!th) continue;
+      const key = th.slice(0, 100).toLowerCase();
+      if (seenThoughts.has(key)) continue;
+      seenThoughts.add(key);
+      thoughts.push(`s${st.step ?? st._idx}: ${th}`);
+    }
+
+    const hasTree = ep.states.some((st) => String(st._prunedTree || '').trim().length > 0);
+    const { payload, deltaSummaryLines, droppedSteps: epDropped } = hasTree
+      ? buildEpisodeColdPayload(traj, ep)
+      : { payload: null, deltaSummaryLines: [], droppedSteps: 0 };
+    droppedSteps += epDropped;
+
+    // Extract main-area landmarks (skipping global navbar boilerplate)
     const landmarkSet = new Set();
     const sampleStates =
-      ep.states.length <= 2 ? ep.states : [ep.states[0], ep.states[Math.floor(ep.states.length / 2)], ep.states[ep.states.length - 1]];
+      ep.states.length <= 2
+        ? ep.states
+        : [ep.states[0], ep.states[Math.floor(ep.states.length / 2)], ep.states[ep.states.length - 1]];
     for (const st of sampleStates) {
-      for (const lm of extractUiLandmarks(st.accessibility_tree, 22)) landmarkSet.add(lm);
+      for (const lm of extractMainAreaLandmarks(st._prunedTree, 18)) landmarkSet.add(lm);
     }
-    const landmarks = [...landmarkSet].slice(0, 32);
+    const mainLandmarks = [...landmarkSet].slice(0, 24);
 
     const uEp = mem.addNode(s.id, {
       id: `${traj.id}-u${ep.episodeIndex}`,
@@ -259,18 +371,25 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
       content: [
         `[Episode ${ep.episodeIndex} | Steps ${stepA}-${stepB} | Page: ${ep.pageTitle}]`,
         `URL: ${ep.urlShort}`,
-        actions.length ? `Actions: ${actions.join(' ; ').slice(0, 800)}` : 'Actions: (page observation)',
+        groundedActions.length
+          ? `Actions: ${groundedActions.join(' ; ').slice(0, 1000)}`
+          : 'Actions: (page observation)',
       ].join('\n'),
       createdAt: turnTs,
     });
+
+    const stateChangesBlock = deltaSummaryLines.length
+      ? `[State Changes]\n${deltaSummaryLines.map((l) => `- ${l}`).join('\n').slice(0, 1400)}`
+      : '';
 
     const aEp = mem.addNode(s.id, {
       id: `${traj.id}-a${ep.episodeIndex}`,
       parentId: uEp.id,
       role: 'assistant',
       content: [
-        thoughts.length ? `Thoughts:\n${thoughts.join('\n').slice(0, 1400)}` : 'Thoughts: (none)',
-        landmarks.length ? `UI landmarks: ${landmarks.join(', ')}` : '',
+        stateChangesBlock,
+        thoughts.length ? `Thoughts:\n${thoughts.join('\n').slice(0, 1000)}` : 'Thoughts: (none)',
+        mainLandmarks.length ? `Main UI: ${mainLandmarks.join(', ')}` : '',
       ]
         .filter(Boolean)
         .join('\n'),
@@ -278,11 +397,8 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
     });
     parentId = aEp.id;
 
-    // Store lossless deduplicated a11y trees into L3 cold archive
-    const hasTree = ep.states.some((st) => String(st.accessibility_tree || '').trim().length > 0);
-    if (hasTree) {
-      const payload = buildEpisodeColdPayload(traj, ep);
-      saveBlockDetail({
+    if (hasTree && payload) {
+      const savedMeta = saveBlockDetail({
         id: `dt-${traj.id}-ep${ep.episodeIndex}`,
         sessionId: s.id,
         blockId: aEp.id,
@@ -292,8 +408,15 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
         title: `Steps ${stepA}-${stepB} · ${ep.pageTitle}`.slice(0, 100),
         payload,
         sourceCreatedAt: turnTs + 1,
+        indexDeltaText: payload.delta_summary,
       });
-      const receipt = `[页面快照] ${ep.pageTitle} (${ep.urlShort}) | steps ${stepA}-${stepB} | UI: ${landmarks.slice(0, 18).join(', ')}`;
+      storedDetailBytes += savedMeta.bytes;
+
+      const oneLineDelta = deltaSummaryLines.join(' ; ').replace(/\s+/g, ' ').trim();
+      const receipt = oneLineDelta
+        ? `[页面变迁] ${ep.pageTitle} (${ep.urlShort}) | ${oneLineDelta}`.slice(0, 320)
+        : `[页面快照] ${ep.pageTitle} (${ep.urlShort}) | 主区: ${mainLandmarks.slice(0, 16).join(', ')}`.slice(0, 320);
+
       indexDetailMetaSlice({
         sessionId: s.id,
         blockId: aEp.id,
@@ -312,6 +435,9 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
     steps: states.length,
     episodes: episodes.length,
     details: detailCount,
+    droppedSteps,
+    rawTreeChars,
+    storedDetailBytes,
   };
 }
 
@@ -385,13 +511,22 @@ export async function ensureDomainMemory({
     let totalSteps = 0;
     let totalEpisodes = 0;
     let totalDetails = 0;
+    let droppedSteps = 0;
+    let rawTreeChars = 0;
+    let storedDetailBytes = 0;
     for (let i = 0; i < haystackIds.length; i += 1) {
       const traj = trajMap.get(haystackIds[i]);
       const r = ingestTrajectoryIntoMemory(mem, traj, baseMs + i * 3_600_000);
       totalSteps += r.steps;
       totalEpisodes += r.episodes;
       totalDetails += r.details;
+      droppedSteps += r.droppedSteps || 0;
+      rawTreeChars += r.rawTreeChars || 0;
+      storedDetailBytes += r.storedDetailBytes || 0;
     }
+    const rawTreeMB = Number((rawTreeChars / (1024 * 1024)).toFixed(2));
+    const storedDetailMB = Number((storedDetailBytes / (1024 * 1024)).toFixed(2));
+    const compressionRatio = storedDetailBytes > 0 ? Number((rawTreeChars / storedDetailBytes).toFixed(2)) : 0;
     manifest = {
       schemaVersion: INGEST_SCHEMA_VERSION,
       signature: expectedSig,
@@ -400,6 +535,10 @@ export async function ensureDomainMemory({
       totalSteps,
       totalEpisodes,
       totalDetails,
+      droppedSteps,
+      rawTreeMB,
+      storedDetailMB,
+      compressionRatio,
       ingestMs: Date.now() - t0,
       builtAt: new Date().toISOString(),
     };

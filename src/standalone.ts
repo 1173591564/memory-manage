@@ -138,6 +138,9 @@ function openStandaloneSqlite(dbFile: string): MemoryDb {
   raw.exec(
     "CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(chunk_id UNINDEXED, session_id UNINDEXED, title_tok, content_tok, tokenize='unicode61 remove_diacritics 2')",
   );
+  raw.exec(
+    "CREATE VIRTUAL TABLE IF NOT EXISTS detail_fts USING fts5(detail_id UNINDEXED, session_id UNINDEXED, block_id UNINDEXED, kind UNINDEXED, tool_name UNINDEXED, title_tok, delta_tok, body_tok, tokenize='unicode61 remove_diacritics 2')",
+  );
 
   let txDepth = 0;
   const encodeRow = (table: string, row: Record<string, unknown>) => {

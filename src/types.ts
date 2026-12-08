@@ -155,6 +155,25 @@ export interface ReadBlockDetailResult {
   totalMatches?: number;
 }
 
+export interface BlockDetailSearchHit {
+  detailId: string;
+  sessionId: string;
+  sessionTitle: string;
+  blockId: string;
+  nodeId: string | null;
+  kind: BlockDetailKind;
+  toolName: string;
+  title: string;
+  bytes: number;
+  sourceDate: string;
+  score: number;
+  matchedInDelta: boolean;
+  matchMode?: 'strict' | 'relaxed';
+  matchedTerms?: number;
+  totalTerms?: number;
+  snippet: string;
+}
+
 export interface SessionBlockIndexEntry {
   blockId: string;
   turnIndex: number;
@@ -194,7 +213,7 @@ export interface ProfileRecallItem {
 
 export interface RecallTraceStep {
   round: number;
-  tool: 'search_history' | 'read_session' | 'read_detail';
+  tool: 'search_history' | 'read_session' | 'read_detail' | 'search_details';
   query?: string;
   dateFrom?: string;
   dateTo?: string;

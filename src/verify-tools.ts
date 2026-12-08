@@ -7,7 +7,17 @@
  *   - 所有读取均强制遵守调用方传入的 MemoryVerifyScope（excludeSessionId / allowedSessionIds / allowCurrentSessionNodeIds）；
  *   - 严格白名单校验 ID 与数值边界，防止路径穿越或单次返回体膨胀。
  */
-import { listSessionBlockIndex, readBlockDetail, readBlockFull } from './block-store.js';
+import { listSessionBlockIndex, readBlockDetail, readBlockFull, searchBlockDetails } from './block-store.js';
+import type { BlockDetailKind } from './types.js';
+
+const VALID_DETAIL_KINDS = new Set<BlockDetailKind>([
+  'web_search',
+  'tool_call',
+  'mcp_tool',
+  'attachment',
+  'surface',
+  'reasoning',
+]);
 
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -126,6 +136,36 @@ export const MEMORY_VERIFY_TOOLS = [
           },
         },
         required: ['sessionId'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'memory_search_details',
+      description:
+        '按关键词直接全库检索全部已归档的 Tier 3 外部细节冷快照（网页无障碍树、下拉菜单/弹窗状态变化、工具输出、终端日志、长附件、工作台数据）。' +
+        '状态变化（新展开菜单/弹窗/值翻转）权重最高；当流前召回遗漏目标页面/冷箱，或需全库排查某控件/选项/报错是否存在时调用，随后用 memory_read_detail 核验。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: '聚焦实体的关键词（如控件名、下拉选项、弹窗标题、报错短语或字段名，必填）。',
+          },
+          kind: {
+            type: 'string',
+            enum: ['web_search', 'tool_call', 'mcp_tool', 'attachment', 'surface', 'reasoning'],
+            description: '可选：限定细节类型过滤。',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 15,
+            description: '最多返回命中条数（默认 8，上限 15）。',
+          },
+        },
+        required: ['query'],
       },
     },
   },
@@ -276,6 +316,62 @@ export function executeMemoryVerifyTool(
       tool: name,
       text: lines.join('\n'),
       meta: { sessionId, count: entries.length },
+    };
+  }
+
+  if (name === 'memory_search_details') {
+    const query = String(args.query || '').trim().slice(0, 160);
+    if (!query) {
+      return { ok: false, tool: name, text: '无效的 query：请提供非空搜索关键词。' };
+    }
+    const kindRaw = typeof args.kind === 'string' ? args.kind.trim() : '';
+    const kind = VALID_DETAIL_KINDS.has(kindRaw as BlockDetailKind) ? (kindRaw as BlockDetailKind) : null;
+    const limit = clampInt(args.limit, 1, 15) ?? 8;
+
+    const hits = searchBlockDetails(query, {
+      kind,
+      limit,
+      excludeSessionId: scope?.excludeSessionId,
+      allowedSessionIds: scope?.allowedSessionIds,
+      allowCurrentSessionNodeIds: scope?.allowCurrentSessionNodeIds,
+    });
+    if (!hits.length) {
+      return {
+        ok: true,
+        tool: name,
+        text: `[冷箱全文关键词反查 | query="${query}" | 精确全词命中: 0 条（全库可访问外部细节中未检索到匹配项）]`,
+        meta: { query, count: 0, strictCount: 0 },
+      };
+    }
+    const strictCount = hits.filter((h) => h.matchMode === 'strict').length;
+    const relaxedCount = hits.length - strictCount;
+    const headerSummary = strictCount === 0
+      ? `精确全词命中: 0 条（全库可访问冷快照中无同时包含全部关键词的记录）；以下仅列出最接近的 ${hits.length} 条部分词宽松匹配供参考`
+      : `精确全词命中: ${strictCount} 条${relaxedCount ? ` + 部分词补充 ${relaxedCount} 条` : ''}`;
+    const lines = [
+      `[冷箱全文关键词反查 | query="${query}" | ${headerSummary} | 可调 memory_read_detail(detailId, match="...") 或 offset=0 精读核验]`,
+    ];
+    for (let i = 0; i < hits.length; i += 1) {
+      const h = hits[i];
+      const deltaBadge = h.matchedInDelta ? ' [状态变化命中]' : '';
+      const modeBadge = h.matchMode === 'relaxed'
+        ? ` [部分词匹配 ${h.matchedTerms ?? '?'}/${h.totalTerms ?? '?'}]`
+        : '';
+      const dateStr = h.sourceDate ? ` | ${h.sourceDate}` : '';
+      lines.push(
+        `${i + 1}. detailId=${h.detailId} | sessionId=${h.sessionId} | blockId=${h.blockId}${dateStr} | ${h.toolName} | ${h.title}${deltaBadge}${modeBadge}\n   ${h.snippet}`,
+      );
+    }
+    return {
+      ok: true,
+      tool: name,
+      text: lines.join('\n'),
+      meta: {
+        query,
+        count: hits.length,
+        strictCount,
+        detailIds: hits.map((h) => h.detailId),
+      },
     };
   }
 

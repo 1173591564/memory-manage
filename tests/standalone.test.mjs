@@ -16,6 +16,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import {
   MEMORY_VERIFY_TOOLS,
+  backfillDetailFts,
   computeSessionBlocks,
   executeMemoryVerifyTool,
   exportAllProfileFacts,
@@ -29,8 +30,10 @@ import {
   orchestrateCrossSessionRecall,
   readBlockDetail,
   readBlockFull,
+  removeNodeDetails,
   saveBlockDetail,
   saveMemoryCheckpoint,
+  searchBlockDetails,
   upsertProfileFact,
 } from '../dist/index.js';
 
@@ -286,8 +289,8 @@ test('standalone memory-manage: full 4-tier write, recall, export/import & priva
     assert.match(recNoHatch.recallBlock, /截断提示/);
     assert.doesNotMatch(recNoHatch.recallBlock, /memory_read_block|memory_read_detail|memory_list_session_blocks/);
 
-    // executeMemoryVerifyTool: all 3 tools + scope isolation enforcement
-    assert.equal(MEMORY_VERIFY_TOOLS.length, 3);
+    // executeMemoryVerifyTool: all 4 tools + scope isolation enforcement
+    assert.equal(MEMORY_VERIFY_TOOLS.length, 4);
     const vList = executeMemoryVerifyTool('memory_list_session_blocks', { sessionId: sLong.id }, { allowedSessionIds: new Set([sLong.id]) });
     assert.equal(vList.ok, true);
     assert.match(vList.text, new RegExp(aLong.id));
@@ -302,17 +305,167 @@ test('standalone memory-manage: full 4-tier write, recall, export/import & priva
     assert.equal(vBlk.ok, true);
     assert.equal(vBlk.meta?.verifiedFull, true);
 
-    // Out-of-scope session must be rejected across all 3 tools
+    // 6c. Pure FTS5 detail_fts: 4x delta_tok boost outranks static passer-by, Git-style payload rendering, backfill, scope & zero-orphan cleanup
+    const sStatic = mem.createSession({ title: 'Static Incident List' });
+    const uStatic = mem.addNode(sStatic.id, { parentId: null, role: 'user', content: 'Visit incidents page.' });
+    const aStatic = mem.addNode(sStatic.id, { parentId: uStatic.id, role: 'assistant', content: 'Viewed static page.' });
+    const dmStatic = saveBlockDetail({
+      id: 'dt-static-passerby',
+      sessionId: sStatic.id,
+      blockId: aStatic.id,
+      nodeId: aStatic.id,
+      kind: 'tool_call',
+      toolName: 'browser_a11y_snapshot',
+      title: 'Steps 1-2 · Incidents View',
+      payload: {
+        format: 'git_a11y_v2',
+        trajectory_id: sStatic.id,
+        page_title: 'Incidents View',
+        step_range: '1-2',
+        outcome: 'success',
+        delta_summary: '',
+        base_snapshot: {
+          steps: [1],
+          pruned_tree: "RootWebArea 'Incidents View'\n  button 'Personalize Form'\n  menuitem 'Filters', expanded=False",
+        },
+        step_diffs: [],
+      },
+    });
+
+    const sDelta = mem.createSession({ title: 'Opened Personalize Form' });
+    const uDelta = mem.addNode(sDelta.id, { parentId: null, role: 'user', content: 'Customize incident form.' });
+    const aDelta = mem.addNode(sDelta.id, { parentId: uDelta.id, role: 'assistant', content: 'Opened dialog.' });
+    const dmDelta = saveBlockDetail({
+      id: 'dt-delta-opened',
+      sessionId: sDelta.id,
+      blockId: aDelta.id,
+      nodeId: aDelta.id,
+      kind: 'tool_call',
+      toolName: 'browser_a11y_snapshot',
+      title: 'Steps 1-4 · Incidents View',
+      payload: {
+        format: 'git_a11y_v2',
+        trajectory_id: sDelta.id,
+        page_title: 'Incidents View',
+        step_range: '1-4',
+        outcome: 'success',
+        delta_summary: "s2 click(button 'Personalize Form') -> +dialog 'Personalize Form' | items: Assigned to, Cost\ns3 click(menuitem 'Filters') -> +menu 'Filters' | items: Incident Mobile, Incident Portal",
+        base_snapshot: {
+          steps: [1],
+          pruned_tree: "RootWebArea 'Incidents View'\n  button 'Personalize Form'\n  menuitem 'Filters', expanded=False",
+        },
+        step_diffs: [
+          {
+            step: 2,
+            grounded_action: "click(button 'Personalize Form')",
+            changed: ["~menuitem 'Filters': expanded=False -> expanded=True"],
+            added: ["dialog 'Personalize Form'", "  checkbox 'Assigned to', checked", "  checkbox 'Cost'"],
+            removed_count: 0,
+          },
+        ],
+      },
+      indexDeltaText: "s2 click(button 'Personalize Form') -> +dialog 'Personalize Form' | items: Assigned to, Cost\ns3 click(menuitem 'Filters') -> +menu 'Filters' | items: Incident Mobile, Incident Portal",
+    });
+
+    // Git-style rendering surfaces transitions summary & diffs before base snapshot
+    const renderedGit = readBlockDetail(dmDelta.id, { maxChars: 4000 });
+    assert.ok(renderedGit);
+    assert.match(renderedGit.text, /\[State Transitions Summary\]/);
+    assert.match(renderedGit.text, /\[Step Diffs\]/);
+    assert.match(renderedGit.text, /~CHANGED:/);
+    assert.match(renderedGit.text, /\+NEW:/);
+    assert.match(renderedGit.text, /\[Base Snapshot/);
+    assert.ok(renderedGit.text.indexOf('[Step Diffs]') < renderedGit.text.indexOf('[Base Snapshot'));
+
+    // 4x delta_tok boost must rank dmDelta (#1) above dmStatic when both mention 'Personalize Form'
+    const ftsHits = searchBlockDetails('Personalize Form', {
+      allowedSessionIds: new Set([sStatic.id, sDelta.id]),
+    });
+    assert.ok(ftsHits.length >= 2);
+    assert.equal(ftsHits[0].detailId, dmDelta.id, 'Delta-matched detail must outrank static passer-by');
+    assert.equal(ftsHits[0].matchedInDelta, true);
+    assert.equal(ftsHits[0].matchMode, 'strict');
+    assert.equal(ftsHits[1].detailId, dmStatic.id);
+    assert.equal(ftsHits[1].matchedInDelta, false);
+    assert.equal(ftsHits[1].matchMode, 'strict');
+
+    // 3-word non-existent query must have 0 strict hits AND filter out 1-word relaxed noise
+    const noisyHits = searchBlockDetails('Alpha Beta Personalize', {
+      allowedSessionIds: new Set([sStatic.id, sDelta.id]),
+    });
+    assert.equal(noisyHits.length, 0, '3-word query with only 1 matching word must filter out 1-word relaxed noise');
+
+    // 2-word query with 0 strict hits in sStatic-only scope must clearly advertise 0 exact matches + relaxed fallback
+    const vSearchRelaxed = executeMemoryVerifyTool(
+      'memory_search_details',
+      { query: 'Personalize Nonexistent' },
+      { allowedSessionIds: new Set([sStatic.id]) },
+    );
+    assert.equal(vSearchRelaxed.ok, true);
+    assert.equal(vSearchRelaxed.meta?.strictCount, 0);
+    assert.match(vSearchRelaxed.text, /精确全词命中: 0 条/);
+    assert.match(vSearchRelaxed.text, /部分词匹配/);
+
+    // executeMemoryVerifyTool('memory_search_details') respects scope isolation
+    const vSearchOk = executeMemoryVerifyTool(
+      'memory_search_details',
+      { query: 'Incident Mobile' },
+      { allowedSessionIds: new Set([sDelta.id]) },
+    );
+    assert.equal(vSearchOk.ok, true);
+    assert.match(vSearchOk.text, /dt-delta-opened/);
+    assert.match(vSearchOk.text, /状态变化命中/);
+
+    const vSearchDenied = executeMemoryVerifyTool(
+      'memory_search_details',
+      { query: 'Incident Mobile' },
+      { allowedSessionIds: new Set([s1.id]) },
+    );
+    assert.equal(vSearchDenied.ok, true);
+    assert.equal(vSearchDenied.meta?.count, 0, 'Out-of-scope detail must never leak via memory_search_details');
+
+    const vSearchStaticOnly = executeMemoryVerifyTool(
+      'memory_search_details',
+      { query: 'Incident Mobile' },
+      { allowedSessionIds: new Set([sStatic.id]) },
+    );
+    assert.equal(vSearchStaticOnly.ok, true);
+    assert.ok(!(vSearchStaticOnly.meta?.detailIds || []).includes(dmDelta.id), 'sDelta detail must never leak into sStatic-only scope');
+
+    // Out-of-scope session must be rejected across read/list tools
     const deniedScope = { allowedSessionIds: new Set([s1.id]) };
     assert.equal(executeMemoryVerifyTool('memory_list_session_blocks', { sessionId: sLong.id }, deniedScope).ok, false);
     assert.equal(executeMemoryVerifyTool('memory_read_detail', { detailId: dmSnap.id, match: 'SSD' }, deniedScope).ok, false);
     assert.equal(executeMemoryVerifyTool('memory_read_block', { blockId: aLong.id }, deniedScope).ok, false);
+
+    // Backfill rebuilds detail_fts cleanly after wipe
+    mem.db.runRaw('DELETE FROM detail_fts');
+    const bf = backfillDetailFts();
+    assert.ok(bf.indexed >= 4, `Expected backfillDetailFts to restore details, got ${bf.indexed}`);
+    assert.equal(searchBlockDetails('Incident Mobile')[0]?.detailId, dmDelta.id);
+
+    // Privacy zero-orphan cleanup on removeNodeDetails & deleteSession
+    removeNodeDetails(sDelta.id, [aDelta.id]);
+    assert.equal(
+      searchBlockDetails('Incident Mobile').some((h) => h.detailId === dmDelta.id),
+      false,
+      'removeNodeDetails must remove dmDelta from searchBlockDetails',
+    );
+    const ftsLeftDelta = mem.db.queryRaw('SELECT count(*) AS cnt FROM detail_fts WHERE detail_id = ?', dmDelta.id);
+    assert.equal(ftsLeftDelta[0]?.cnt, 0, 'removeNodeDetails must leave zero orphan rows in detail_fts');
 
     // 7. Physical privacy cleanup on session delete
     const detDir = path.join(mem.detailsDir, s2.id);
     assert.ok(fs.existsSync(detDir));
     mem.deleteSession(s2.id);
     assert.equal(fs.existsSync(detDir), false, 'Deleting session must remove physical details/<sid>/ directory');
+    assert.equal(
+      searchBlockDetails('COLD_DETAIL_TOKEN_99').some((h) => h.sessionId === s2.id),
+      false,
+      'deleteSession must remove s2 details from searchBlockDetails',
+    );
+    const ftsLeftS2 = mem.db.queryRaw('SELECT count(*) AS cnt FROM detail_fts WHERE session_id = ?', s2.id);
+    assert.equal(ftsLeftS2[0]?.cnt, 0, 'deleteSession must leave zero orphan rows in detail_fts');
   } finally {
     mem.close();
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

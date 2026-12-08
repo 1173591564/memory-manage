@@ -16,10 +16,11 @@ import path from 'node:path';
 import { getDetailsDir } from './host.js';
 import { getDb } from './host.js';
 import { getSession, pathOf } from './host.js';
-import { formatDateYmd, parseSearchQuery } from './tokenizer.js';
+import { formatDateYmd, parseSearchQuery, tokenizeForIndex } from './tokenizer.js';
 import type {
   BlockDetailKind,
   BlockDetailMeta,
+  BlockDetailSearchHit,
   BlockRecord,
   ChatNode,
   ReadBlockDetailResult,
@@ -27,9 +28,25 @@ import type {
   SessionBlockIndexEntry,
   SessionTree,
 } from './types.js';
+import type { MemoryDb } from './host.js';
 
 const SAFE_ID_RE = /^[\w-]+$/;
 const MAX_DETAIL_JSON_CHARS = 128_000;
+const detailFtsReadyDbs = new WeakSet<object>();
+
+function ensureDetailFtsTable(db: MemoryDb): boolean {
+  if (db.kind !== 'sqlite' || !db.exec || !db.runRaw || !db.queryRaw) return false;
+  if (detailFtsReadyDbs.has(db as unknown as object)) return true;
+  try {
+    db.exec(
+      "CREATE VIRTUAL TABLE IF NOT EXISTS detail_fts USING fts5(detail_id UNINDEXED, session_id UNINDEXED, block_id UNINDEXED, kind UNINDEXED, tool_name UNINDEXED, title_tok, delta_tok, body_tok, tokenize='unicode61 remove_diacritics 2')",
+    );
+    detailFtsReadyDbs.add(db as unknown as object);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function detailsRootDir(): string {
   return getDetailsDir();
@@ -385,7 +402,7 @@ function capDetailPayload(payload: unknown): { serialized: string; truncated: bo
   return { serialized: wrapped, truncated: true };
 }
 
-/** 写入一条 Tier 3 外部细节冷文件（原子写盘 + 元数据入表 + 刷新所属 Block 摘要） */
+/** 写入一条 Tier 3 外部细节冷文件（原子写盘 + 元数据入表 + 刷新所属 Block 摘要 + 零向量同步 detail_fts） */
 export function saveBlockDetail(input: {
   id?: string;
   sessionId: string;
@@ -396,6 +413,7 @@ export function saveBlockDetail(input: {
   title: string;
   payload: unknown;
   sourceCreatedAt?: number | null;
+  indexDeltaText?: string;
 }): BlockDetailMeta {
   const sid = safeId(input.sessionId);
   const detailId = input.id ? safeId(input.id) : `dt-${crypto.randomBytes(8).toString('hex')}`;
@@ -434,7 +452,7 @@ export function saveBlockDetail(input: {
   });
   refreshBlockDetailSummary(input.blockId);
 
-  return {
+  const meta: BlockDetailMeta = {
     id: detailId,
     sessionId: sid,
     blockId: input.blockId,
@@ -447,6 +465,8 @@ export function saveBlockDetail(input: {
     sourceCreatedAt,
     createdAt: now,
   };
+  syncDetailFtsRow(meta, serialized, input.indexDeltaText);
+  return meta;
 }
 
 function sliceAroundFocusWithRange(
@@ -544,6 +564,71 @@ function formatDetailPayloadForModel(meta: BlockDetailMeta, rawJson: string): st
         parts.push(`已提交动作：\n${JSON.stringify(data.actions.slice(-6), null, 2)}`);
       }
       return parts.join('\n');
+    }
+    if (data.format === 'git_a11y_v2' || (data.base_snapshot && Array.isArray(data.step_diffs))) {
+      const lines: string[] = [];
+      const metaHeader = [
+        data.trajectory_id ? `trajectory=${String(data.trajectory_id)}` : '',
+        data.page_title ? `page=${String(data.page_title)}` : '',
+        data.url ? `url=${String(data.url)}` : '',
+        data.step_range ? `steps=${String(data.step_range)}` : '',
+        data.outcome ? `outcome=${String(data.outcome)}` : '',
+      ].filter(Boolean);
+      if (metaHeader.length) lines.push(metaHeader.join(' | '));
+
+      if (typeof data.delta_summary === 'string' && data.delta_summary.trim()) {
+        lines.push(`\n[State Transitions Summary]\n${data.delta_summary.trim()}`);
+      }
+
+      const diffs = Array.isArray(data.step_diffs) ? data.step_diffs as Array<Record<string, unknown>> : [];
+      if (diffs.length) {
+        lines.push('\n[Step Diffs]');
+        for (const d of diffs) {
+          if (!d || typeof d !== 'object') continue;
+          const stepLabel = Array.isArray(d.steps) ? d.steps.join(',') : String(d.step ?? '?');
+          const actLabel = String(d.grounded_action || d.action || '(observation)').trim();
+          lines.push(`--- Step ${stepLabel} | ${actLabel} ---`);
+          if (typeof d.thought === 'string' && d.thought.trim()) {
+            lines.push(`Thought: ${d.thought.trim()}`);
+          }
+          if (typeof d.full_snapshot === 'string' && d.full_snapshot.trim()) {
+            lines.push(`[Major View Change — Full Clean Snapshot]\n${d.full_snapshot.trim()}`);
+            continue;
+          }
+          const changed = Array.isArray(d.changed) ? d.changed.map((x) => String(x)).filter(Boolean) : [];
+          const added = Array.isArray(d.added) ? d.added.map((x) => String(x)).filter(Boolean) : [];
+          const removedCount = Number(d.removed_count || 0) || 0;
+          if (changed.length) {
+            lines.push('~CHANGED:');
+            lines.push(...changed);
+          }
+          if (added.length) {
+            lines.push('+NEW:');
+            lines.push(...added);
+          }
+          if (removedCount > 0) {
+            lines.push(`(${removedCount} lines removed)`);
+          }
+        }
+      }
+
+      const base = data.base_snapshot;
+      if (typeof base === 'string' && base.trim()) {
+        lines.push(`\n[Base Snapshot (Initial Clean Page)]\n${base.trim()}`);
+      } else if (base && typeof base === 'object') {
+        const b = base as Record<string, unknown>;
+        const bStep = Array.isArray(b.steps) ? b.steps.join(',') : String(b.step ?? '?');
+        lines.push(`\n[Base Snapshot (Initial Clean Page, step ${bStep})]`);
+        if (typeof b.url === 'string' && b.url.trim()) lines.push(`URL: ${b.url.trim()}`);
+        if (typeof b.grounded_action === 'string' && b.grounded_action.trim()) {
+          lines.push(`Action: ${b.grounded_action.trim()}`);
+        }
+        if (typeof b.thought === 'string' && b.thought.trim()) lines.push(`Thought: ${b.thought.trim()}`);
+        const treeBody = b.pruned_tree ?? b.accessibility_tree ?? b.text ?? b.content;
+        if (typeof treeBody === 'string' && treeBody.trim()) lines.push(treeBody.trim());
+      }
+
+      if (lines.length) return lines.join('\n');
     }
     if (Array.isArray(data.snapshots)) {
       const lines: string[] = [];
@@ -1027,9 +1112,10 @@ export function readBlockDetail(
   };
 }
 
-/** 隐私清理：删除整条会话的 blocks、blockDetails 及磁盘 details/<sessionId>/ 目录 */
+/** 隐私清理：删除整条会话的 blocks、blockDetails、detail_fts 及磁盘 details/<sessionId>/ 目录 */
 export function removeSessionDetails(sessionId: string): void {
   const db = getDb();
+  deleteDetailFtsBySessionId(sessionId);
   db.delete('blockDetails', { sessionId });
   db.delete('blocks', { sessionId });
   if (SAFE_ID_RE.test(sessionId)) {
@@ -1041,7 +1127,7 @@ export function removeSessionDetails(sessionId: string): void {
   }
 }
 
-/** 隐私清理：删除被回退/移除节点关联的 blockDetails 行与磁盘 JSON 文件 */
+/** 隐私清理：删除被回退/移除节点关联的 blockDetails 行、detail_fts 行与磁盘 JSON 文件 */
 export function removeNodeDetails(sessionId: string, nodeIds: string[]): void {
   if (!nodeIds.length) return;
   const doomed = new Set<string>(nodeIds);
@@ -1053,6 +1139,7 @@ export function removeNodeDetails(sessionId: string, nodeIds: string[]): void {
   const affectedBlocks = new Set<string>();
   for (const r of rows) {
     if (doomed.has(r.blockId) || (r.nodeId && doomed.has(r.nodeId))) {
+      deleteDetailFtsByDetailId(r.id);
       db.delete('blockDetails', { id: r.id });
       const fp = resolveDetailFilePath(r.filePath);
       if (fp) {
@@ -1063,4 +1150,440 @@ export function removeNodeDetails(sessionId: string, nodeIds: string[]): void {
   }
   syncSessionBlocks(sessionId);
   for (const bid of affectedBlocks) refreshBlockDetailSummary(bid);
+}
+
+/* ---------------- Tier 3 纯关键词倒排索引（detail_fts，零向量池污染） ---------------- */
+
+function extractDetailDeltaText(rawJson: string, explicitDeltaText?: string): string {
+  if (typeof explicitDeltaText === 'string' && explicitDeltaText.trim()) {
+    return explicitDeltaText.trim();
+  }
+  try {
+    const data = JSON.parse(rawJson) as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof data.delta_summary === 'string' && data.delta_summary.trim()) {
+      parts.push(data.delta_summary.trim());
+    }
+    if (Array.isArray(data.step_diffs)) {
+      for (const d of data.step_diffs as Array<Record<string, unknown>>) {
+        if (!d || typeof d !== 'object') continue;
+        if (typeof d.grounded_action === 'string' && d.grounded_action.trim()) parts.push(d.grounded_action.trim());
+        else if (typeof d.action === 'string' && d.action.trim()) parts.push(d.action.trim());
+        if (typeof d.highlight === 'string' && d.highlight.trim()) parts.push(d.highlight.trim());
+        if (Array.isArray(d.changed)) {
+          for (const c of d.changed) if (typeof c === 'string' && c.trim()) parts.push(c.trim());
+        }
+        if (Array.isArray(d.added)) {
+          for (const a of d.added) if (typeof a === 'string' && a.trim()) parts.push(a.trim());
+        }
+      }
+    }
+    return parts.join('\n').slice(0, 12_000);
+  } catch {
+    return '';
+  }
+}
+
+function dedupLinesForFts(text: string): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const key = rawLine.trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out.join('\n');
+}
+
+function extractDetailIndexParts(
+  meta: BlockDetailMeta,
+  rawJson: string,
+  explicitDeltaText?: string,
+): { titleText: string; deltaText: string; bodyText: string; titleTok: string; deltaTok: string; bodyTok: string } {
+  const titleText = `${meta.title || ''} ${meta.toolName || ''}`.trim();
+  const deltaText = extractDetailDeltaText(rawJson, explicitDeltaText);
+  const formatted = formatDetailPayloadForModel(meta, rawJson).trim();
+  const bodyText = dedupLinesForFts(formatted);
+  return {
+    titleText,
+    deltaText,
+    bodyText,
+    titleTok: tokenizeForIndex(titleText, 240),
+    deltaTok: deltaText ? tokenizeForIndex(deltaText, 1600) : '',
+    bodyTok: bodyText ? tokenizeForIndex(bodyText, 4800) : '',
+  };
+}
+
+function syncDetailFtsRow(meta: BlockDetailMeta, rawJson: string, explicitDeltaText?: string): void {
+  const db = getDb();
+  if (!ensureDetailFtsTable(db) || !db.runRaw) return;
+  try {
+    const parts = extractDetailIndexParts(meta, rawJson, explicitDeltaText);
+    db.runRaw('DELETE FROM detail_fts WHERE detail_id = ?', meta.id);
+    db.runRaw(
+      'INSERT INTO detail_fts (detail_id, session_id, block_id, kind, tool_name, title_tok, delta_tok, body_tok) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      meta.id,
+      meta.sessionId,
+      meta.blockId,
+      meta.kind,
+      meta.toolName,
+      parts.titleTok,
+      parts.deltaTok,
+      parts.bodyTok,
+    );
+  } catch {
+    // FTS 同步失败不阻断冷文件写盘主流程
+  }
+}
+
+function deleteDetailFtsByDetailId(detailId: string): void {
+  const db = getDb();
+  if (!ensureDetailFtsTable(db) || !db.runRaw) return;
+  try {
+    db.runRaw('DELETE FROM detail_fts WHERE detail_id = ?', detailId);
+  } catch { /* ignore */ }
+}
+
+function deleteDetailFtsBySessionId(sessionId: string): void {
+  const db = getDb();
+  if (!ensureDetailFtsTable(db) || !db.runRaw) return;
+  try {
+    db.runRaw('DELETE FROM detail_fts WHERE session_id = ?', sessionId);
+  } catch { /* ignore */ }
+}
+
+/** 补建或全量重建 Tier 3 冷箱纯关键词倒排表 detail_fts（零向量调用、不触碰 searchChunks） */
+export function backfillDetailFts({ forceRebuild = false }: { forceRebuild?: boolean } = {}): {
+  indexed: number;
+  removed: number;
+} {
+  const db = getDb();
+  if (!ensureDetailFtsTable(db) || !db.runRaw || !db.queryRaw) {
+    return { indexed: 0, removed: 0 };
+  }
+  const metas = (db.all('blockDetails') as Array<Record<string, unknown>>)
+    .map(rowToDetailMeta)
+    .filter((x): x is BlockDetailMeta => !!x);
+  const liveIds = new Set(metas.map((m) => m.id));
+  let indexed = 0;
+  let removed = 0;
+
+  db.transaction(() => {
+    const existingIds = new Set<string>();
+    if (forceRebuild) {
+      db.runRaw!('DELETE FROM detail_fts');
+    } else {
+      const ftsRows = db.queryRaw!('SELECT detail_id FROM detail_fts') as Array<{ detail_id: string }>;
+      for (const r of ftsRows) {
+        if (!r.detail_id) continue;
+        if (!liveIds.has(r.detail_id)) {
+          db.runRaw!('DELETE FROM detail_fts WHERE detail_id = ?', r.detail_id);
+          removed += 1;
+        } else {
+          existingIds.add(r.detail_id);
+        }
+      }
+    }
+
+    for (const meta of metas) {
+      if (!forceRebuild && existingIds.has(meta.id)) continue;
+      const fullPath = resolveDetailFilePath(meta.filePath);
+      if (!fullPath || !fs.existsSync(fullPath)) continue;
+      let rawJson = '';
+      try {
+        rawJson = fs.readFileSync(fullPath, 'utf8');
+      } catch {
+        continue;
+      }
+      syncDetailFtsRow(meta, rawJson);
+      indexed += 1;
+    }
+  });
+
+  return { indexed, removed };
+}
+
+function buildDetailSearchSnippet(
+  meta: BlockDetailMeta,
+  rawJson: string,
+  terms: string[],
+  matchedInDelta: boolean,
+): string {
+  const deltaText = matchedInDelta ? extractDetailDeltaText(rawJson) : '';
+  const sourceText = deltaText || formatDetailPayloadForModel(meta, rawJson).trim();
+  if (!sourceText) return '';
+  const lines = sourceText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lowerTerms = terms.map((t) => t.toLowerCase()).filter((t) => t.length >= 2);
+  if (lowerTerms.length) {
+    const picked: string[] = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const low = lines[i].toLowerCase();
+      if (lowerTerms.some((t) => low.includes(t))) {
+        if (i > 0 && picked.length === 0) picked.push(lines[i - 1]);
+        picked.push(lines[i]);
+        if (i + 1 < lines.length && picked.join(' | ').length < 220) picked.push(lines[i + 1]);
+        if (picked.join(' | ').length >= 260) break;
+      }
+    }
+    if (picked.length) {
+      const dedup = [...new Set(picked)];
+      const joined = dedup.join(' | ');
+      return joined.length > 280 ? `${joined.slice(0, 279)}…` : joined;
+    }
+  }
+  const compact = lines.slice(0, 4).join(' | ');
+  return compact.length > 280 ? `${compact.slice(0, 279)}…` : compact;
+}
+
+/**
+ * 全库纯关键词反查 Tier 3 冷细节（SQLite 下走 detail_fts 三列加权 BM25：delta=4× / title=2.5× / body=1×；
+ * 非 SQLite 文件引擎下自动降级为轻扫文件匹配；绝不污染向量池，严格遵守作用域隔离）。
+ */
+export function searchBlockDetails(
+  query: string,
+  opts?: {
+    kind?: BlockDetailKind | null;
+    limit?: number;
+    excludeSessionId?: string | null;
+    allowedSessionIds?: ReadonlySet<string> | null;
+    allowCurrentSessionNodeIds?: ReadonlySet<string> | null;
+  },
+): BlockDetailSearchHit[] {
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const limit = Math.max(1, Math.min(20, Math.floor(Number(opts?.limit ?? 8)) || 8));
+  const parsed = parseSearchQuery(q);
+  const terms = [...new Set([
+    ...parsed.bm25Terms,
+    ...q.split(/[\s,，、/;；|"'()（）]+/).map((s) => s.trim().toLowerCase()).filter((s) => s.length >= 2),
+  ])];
+  const contentTerms = parsed.bm25Terms.length
+    ? [...new Set(parsed.bm25Terms.map((t) => t.toLowerCase()).filter(Boolean))]
+    : terms;
+  const totalTerms = contentTerms.length;
+  const minRelaxedTerms = totalTerms >= 3 ? 2 : 1;
+  if (!terms.length && !parsed.strictFts && !parsed.relaxedFts) return [];
+
+  const countMatchedTerms = (haystackLower: string): number => {
+    let cnt = 0;
+    for (const t of contentTerms) {
+      if (haystackLower.includes(t)) cnt += 1;
+    }
+    return cnt;
+  };
+
+  const isMetaAllowed = (meta: BlockDetailMeta): boolean => {
+    if (opts?.kind && meta.kind !== opts.kind) return false;
+    if (opts?.excludeSessionId && meta.sessionId === opts.excludeSessionId) {
+      const allowedCur = opts.allowCurrentSessionNodeIds;
+      if (!allowedCur || !meta.nodeId || !allowedCur.has(meta.nodeId)) return false;
+    }
+    if (opts?.allowedSessionIds && opts.allowedSessionIds.size && !opts.allowedSessionIds.has(meta.sessionId)) {
+      return false;
+    }
+    return true;
+  };
+
+  const db = getDb();
+  const sessTitleCache = new Map<string, string>();
+  const getSessionTitle = (sid: string): string => {
+    const cached = sessTitleCache.get(sid);
+    if (cached !== undefined) return cached;
+    const t = getSession(sid)?.title || '历史对话';
+    sessTitleCache.set(sid, t);
+    return t;
+  };
+
+  const readRawJson = (meta: BlockDetailMeta): string => {
+    const fullPath = resolveDetailFilePath(meta.filePath);
+    if (!fullPath || !fs.existsSync(fullPath)) return '';
+    try { return fs.readFileSync(fullPath, 'utf8'); } catch { return ''; }
+  };
+
+  if (ensureDetailFtsTable(db) && db.queryRaw) {
+    // 兼容存量老库：若 detail_fts 为空但 blockDetails 已有数据，自动回填一次
+    try {
+      const cntRows = db.queryRaw('SELECT count(*) AS cnt FROM detail_fts') as Array<{ cnt: number }>;
+      if ((cntRows[0]?.cnt ?? 0) === 0) {
+        const bdCnt = db.queryRaw('SELECT count(*) AS cnt FROM blockDetails') as Array<{ cnt: number }>;
+        if ((bdCnt[0]?.cnt ?? 0) > 0) {
+          backfillDetailFts();
+        }
+      }
+    } catch { /* ignore */ }
+
+    const queryFtsRows = (expr: string, fetchLimit: number) => {
+      if (!expr) return [] as Array<{ detail_id: string; rank: number; delta_rank: number }>;
+      try {
+        return db.queryRaw!(
+          'SELECT detail_id, bm25(detail_fts, 0.0, 0.0, 0.0, 0.0, 0.0, 2.5, 4.0, 1.0) AS rank, bm25(detail_fts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0) AS delta_rank FROM detail_fts WHERE detail_fts MATCH ? ORDER BY rank ASC LIMIT ?',
+          expr,
+          fetchLimit,
+        ) as Array<{ detail_id: string; rank: number; delta_rank: number }>;
+      } catch {
+        return [];
+      }
+    };
+
+    const fetchCap = Math.max(limit * 5, 48);
+    const strictRows = parsed.strictFts ? queryFtsRows(parsed.strictFts, fetchCap) : [];
+    const strictIds = new Set<string>();
+    const strictHits: BlockDetailSearchHit[] = [];
+
+    for (const r of strictRows) {
+      if (!r.detail_id || strictIds.has(r.detail_id)) continue;
+      const meta = rowToDetailMeta(db.get('blockDetails', { id: r.detail_id }) as Record<string, unknown> | null);
+      if (!meta || !isMetaAllowed(meta)) continue;
+      strictIds.add(r.detail_id);
+      const rawJson = readRawJson(meta);
+      const matchedInDelta = Number(r.delta_rank) < 0;
+      const score = Math.abs(Number(r.rank) || 0) + (matchedInDelta ? 2.5 : 0);
+      strictHits.push({
+        detailId: meta.id,
+        sessionId: meta.sessionId,
+        sessionTitle: getSessionTitle(meta.sessionId),
+        blockId: meta.blockId,
+        nodeId: meta.nodeId,
+        kind: meta.kind,
+        toolName: meta.toolName,
+        title: meta.title,
+        bytes: meta.bytes,
+        sourceDate: formatDateYmd(meta.sourceCreatedAt || meta.createdAt) || '',
+        score: Number(score.toFixed(4)),
+        matchedInDelta,
+        matchMode: 'strict',
+        matchedTerms: totalTerms,
+        totalTerms,
+        snippet: buildDetailSearchSnippet(meta, rawJson, contentTerms, matchedInDelta),
+      });
+    }
+    strictHits.sort((a, b) => (b.score - a.score) || a.detailId.localeCompare(b.detailId));
+
+    // 仅当精确全词命中不足 3 条时，才谨慎补充宽松部分词命中，并严控噪声上限（≤4 条，3+ 词查询至少命中 2 词）
+    const relaxedHits: BlockDetailSearchHit[] = [];
+    const strictThreshold = Math.min(limit, 3);
+    if (strictHits.length < strictThreshold && parsed.relaxedFts && parsed.relaxedFts !== parsed.strictFts) {
+      const relaxedRows = queryFtsRows(parsed.relaxedFts, fetchCap);
+      const seenRelaxed = new Set<string>(strictIds);
+      for (const r of relaxedRows) {
+        if (!r.detail_id || seenRelaxed.has(r.detail_id)) continue;
+        seenRelaxed.add(r.detail_id);
+        const meta = rowToDetailMeta(db.get('blockDetails', { id: r.detail_id }) as Record<string, unknown> | null);
+        if (!meta || !isMetaAllowed(meta)) continue;
+        const rawJson = readRawJson(meta);
+        const deltaText = extractDetailDeltaText(rawJson);
+        const bodyText = formatDetailPayloadForModel(meta, rawJson);
+        const haystackLow = `${meta.title} ${meta.toolName}\n${deltaText}\n${bodyText}`.toLowerCase();
+        const matchedTerms = countMatchedTerms(haystackLow);
+        if (matchedTerms < minRelaxedTerms) continue;
+        const matchedInDelta = Number(r.delta_rank) < 0;
+        const score = Math.abs(Number(r.rank) || 0) * 0.72 + (matchedInDelta ? 2.5 : 0);
+        relaxedHits.push({
+          detailId: meta.id,
+          sessionId: meta.sessionId,
+          sessionTitle: getSessionTitle(meta.sessionId),
+          blockId: meta.blockId,
+          nodeId: meta.nodeId,
+          kind: meta.kind,
+          toolName: meta.toolName,
+          title: meta.title,
+          bytes: meta.bytes,
+          sourceDate: formatDateYmd(meta.sourceCreatedAt || meta.createdAt) || '',
+          score: Number(score.toFixed(4)),
+          matchedInDelta,
+          matchMode: 'relaxed',
+          matchedTerms,
+          totalTerms,
+          snippet: buildDetailSearchSnippet(meta, rawJson, contentTerms, matchedInDelta),
+        });
+      }
+      relaxedHits.sort(
+        (a, b) =>
+          ((b.matchedTerms ?? 0) - (a.matchedTerms ?? 0))
+          || (Number(b.matchedInDelta) - Number(a.matchedInDelta))
+          || (b.score - a.score)
+          || a.detailId.localeCompare(b.detailId),
+      );
+    }
+
+    const relaxedCap = strictHits.length === 0
+      ? Math.min(limit, 4)
+      : Math.min(Math.max(0, limit - strictHits.length), 3);
+    return [...strictHits.slice(0, limit), ...relaxedHits.slice(0, relaxedCap)].slice(0, limit);
+  }
+
+  // 非 SQLite 兜底引擎（ORM_ENGINE=file）：镜像相同的 strict vs relaxed 精度纪律
+  const allMetas = (db.all('blockDetails') as Array<Record<string, unknown>>)
+    .map(rowToDetailMeta)
+    .filter((x): x is BlockDetailMeta => !!x && isMetaAllowed(x));
+  const strictScored: BlockDetailSearchHit[] = [];
+  const relaxedScored: BlockDetailSearchHit[] = [];
+
+  for (const meta of allMetas) {
+    const rawJson = readRawJson(meta);
+    if (!rawJson) continue;
+    const titleLow = `${meta.title} ${meta.toolName}`.toLowerCase();
+    const deltaLow = extractDetailDeltaText(rawJson).toLowerCase();
+    const bodyLow = formatDetailPayloadForModel(meta, rawJson).toLowerCase();
+
+    let score = 0;
+    let deltaHits = 0;
+    let matchedTerms = 0;
+    for (const term of contentTerms) {
+      const inTitle = titleLow.includes(term);
+      const inDelta = deltaLow.length > 0 && deltaLow.includes(term);
+      const inBody = bodyLow.includes(term);
+      if (inTitle || inDelta || inBody) matchedTerms += 1;
+      if (inTitle) score += 2.5;
+      if (inDelta) {
+        score += 4.0;
+        deltaHits += 1;
+      }
+      if (inBody) score += 1.0;
+    }
+    if (score <= 0 || matchedTerms === 0) continue;
+    const isStrict = matchedTerms >= totalTerms;
+    if (!isStrict && matchedTerms < minRelaxedTerms) continue;
+    const matchedInDelta = deltaHits > 0;
+    if (isStrict && totalTerms > 1) score *= 1.35;
+    if (matchedInDelta) score += 2.5;
+
+    const hit: BlockDetailSearchHit = {
+      detailId: meta.id,
+      sessionId: meta.sessionId,
+      sessionTitle: getSessionTitle(meta.sessionId),
+      blockId: meta.blockId,
+      nodeId: meta.nodeId,
+      kind: meta.kind,
+      toolName: meta.toolName,
+      title: meta.title,
+      bytes: meta.bytes,
+      sourceDate: formatDateYmd(meta.sourceCreatedAt || meta.createdAt) || '',
+      score: Number(score.toFixed(4)),
+      matchedInDelta,
+      matchMode: isStrict ? 'strict' : 'relaxed',
+      matchedTerms,
+      totalTerms,
+      snippet: buildDetailSearchSnippet(meta, rawJson, contentTerms, matchedInDelta),
+    };
+    if (isStrict) strictScored.push(hit);
+    else relaxedScored.push(hit);
+  }
+
+  strictScored.sort((a, b) => (b.score - a.score) || a.detailId.localeCompare(b.detailId));
+  relaxedScored.sort(
+    (a, b) =>
+      ((b.matchedTerms ?? 0) - (a.matchedTerms ?? 0))
+      || (Number(b.matchedInDelta) - Number(a.matchedInDelta))
+      || (b.score - a.score)
+      || a.detailId.localeCompare(b.detailId),
+  );
+  if (strictScored.length >= Math.min(limit, 3)) {
+    return strictScored.slice(0, limit);
+  }
+  const relaxedCap = strictScored.length === 0
+    ? Math.min(limit, 4)
+    : Math.min(Math.max(0, limit - strictScored.length), 3);
+  return [...strictScored.slice(0, limit), ...relaxedScored.slice(0, relaxedCap)].slice(0, limit);
 }

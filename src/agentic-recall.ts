@@ -15,11 +15,20 @@ import { errorMessage, isAbortError } from './errors.js';
 import { isComplexHistoryQuery, recallCrossSessionMemory, shouldEscalateFromStage0 } from './rag-recall.js';
 import { hybridSearchChunks, type SearchChunkHit } from './search.js';
 import { getSession, listSessionHeads, pathOf } from './host.js';
-import { getBlock, listBlockDetails, readBlockDetail, resolveNodeBlockId } from './block-store.js';
+import { getBlock, listBlockDetails, readBlockDetail, resolveNodeBlockId, searchBlockDetails } from './block-store.js';
 import { formatDateYmd, parseSearchQuery } from './tokenizer.js';
 import { recordUsage } from './host.js';
 import { buildProfileSourceGroundings, matchProfileFacts } from './user-profile.js';
-import type { ChatNode, ProfileRecallItem, RecallItem, RecallTraceStep } from './types.js';
+import type { BlockDetailKind, ChatNode, ProfileRecallItem, RecallItem, RecallTraceStep } from './types.js';
+
+const VALID_DETAIL_KINDS = new Set<BlockDetailKind>([
+  'web_search',
+  'tool_call',
+  'mcp_tool',
+  'attachment',
+  'surface',
+  'reasoning',
+]);
 
 const MAX_ROUNDS = 4;
 const MAX_TOOL_CALLS = 10;
@@ -88,7 +97,7 @@ const AGENT_TOOLS = [
       parameters: {
         type: 'object',
         properties: {
-          detailId: { type: 'string', description: 'read_session 返回的 detailId（形如 dt-...）' },
+          detailId: { type: 'string', description: 'read_session 或 search_details 返回的 detailId（形如 dt-...）' },
           focus: { type: 'string', description: '可选关注关键词（未传 offset/match 时用于居中截取超长外部输出）' },
           offset: { type: 'integer', minimum: 0, description: '可选精确分页起始字符偏移量（传 0 从头看，或传 nextOffset 续读）' },
           limit: { type: 'integer', minimum: 500, maximum: 6000, description: '可选单次最多读取字符数（默认 4000，最大 6000）' },
@@ -98,23 +107,52 @@ const AGENT_TOOLS = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'search_details',
+      description: '直接按关键词全库反查全部已归档的 Tier 3 外部细节冷快照（网页无障碍树、下拉菜单/弹窗状态变化、工具输出、终端日志、附件或工作台）。其中「状态变化（新展开菜单/弹窗/值翻转）」权重最高（4×），可一秒从数百个相似页面中锁死真正触发交互或包含目标字段的 detailId，随后用 read_detail 精读核验。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: '聚焦实体的搜索词（如按钮/下拉项/弹窗名、表单字段、报错文字或附件关键词）',
+          },
+          kind: {
+            type: 'string',
+            enum: ['web_search', 'tool_call', 'mcp_tool', 'attachment', 'surface', 'reasoning'],
+            description: '可选：限定细节类型',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 12,
+            description: '返回最多条数（默认 8，上限 12）',
+          },
+        },
+        required: ['query'],
+      },
+    },
+  },
 ];
 
-const AGENT_SYSTEM_PROMPT = `你是 Workbot 的跨会话历史记忆「图书管理员」。你的唯一职责是在主模型作答前，通过调用 search_history、read_session 和 read_detail 工具定位并筛选出真正相关的历史会话与细节，把干净的一手原文交由主模型独立推理。
+const AGENT_SYSTEM_PROMPT = `你是 Workbot 的跨会话历史记忆「图书管理员」。你的唯一职责是在主模型作答前，通过调用 search_history、search_details、read_session 和 read_detail 工具定位并筛选出真正相关的历史会话与细节，把干净的一手原文交由主模型独立推理。
 
 检索策略：
-1. 首轮可并发调用 2-3 次 search_history：
-   - 若涉及盘点/计数/汇总（如「买过几种植物 / 看过几个医生 / 做过几个项目」），请拆出不同的具体下位词或表述角度分别检索；
+1. 首轮可并发调用 2-3 次 search_history 或 search_details：
+   - 若用户追问**具体的网页界面元素、下拉菜单选项、弹窗内容、表单字段/状态、报错文本、工具原始输出或附件细节**，或当 search_history 命中过多相似页面、线索偏弱时，**优先调用 search_details 直接全库反查 Tier 3 冷箱**（状态变化/步间增量权重更高，可直接定位到唯一触发交互的 detailId）；
+   - 若涉及盘点/计数/汇总（如「买过几种植物 / 看过几个医生 / 做过几个项目」），请拆出不同的具体下位词或表述角度分别调用 search_history；
    - 若涉及相对时间（如「上个月 / 最近两周 / 今年」），结合今天日期推算宽松的 dateFrom/dateTo（多留 7 天缓冲）；
    - 若涉及两跳事件（如「看医生前一天几点睡的」），第一轮先定位锚点事件拿到准确日期，第二轮再带日期窗查关联事件；
    - 若追问助手曾给出的表格、清单、排班或方案，请在 search_history 传 role="all" 或 "assistant"，并对命中的长会话调用 read_session 核对尾轮终版。
-2. 审阅返回的带日期片段：若某候选会话可能藏有跨轮细节、长表格或修订版，用 read_session 精读确认；若 read_session 中提示某轮挂有「外部细节指针 (detailId=...)」且用户正追问具体网页链接、页面元素/选项、MCP/工具原始返回、附件内容或工作台数据，再调用 read_detail 按需打开（超长快照可用 offset 翻页或用 match 做 100% 全文关键词核验）；确认足够后立刻结束工具调用。
+2. 审阅返回的带日期片段与冷箱反查结果：若某候选会话可能藏有跨轮细节、长表格或修订版，用 read_session 精读确认；对 search_details 或 read_session 给出的目标 detailId，用 read_detail 按需打开（超长快照可用 offset 翻页或用 match 做 100% 全文关键词核验）；确认足够后立刻结束工具调用。
 3. **最终只输出单个合法 JSON 对象（严禁 Markdown 代码块围栏、严禁长篇散文总结、严禁自行算加减或下最终结论、严禁编造不存在的 sessionId/blockId/detailId — 程序只信任你返回的真实编号并直接从原件搬运）**：
    {"selected":[{"sessionId":"最相关会话的sessionId","blockIds":["可选命中blockId"],"detailIds":["可选相关detailId"],"focus":"可选：1-4个核心关键词便于定位原话"}],"noEvidence":false}
 4. 筛选准则：
    - 按相关程度从高到低排列 selected（最多 10 条），**剔除明显无关的检索噪音会话与无效 detailId**；
-   - 凡是包含相关事实、数字、日期或可能有助于主模型核验的候选会话，宁可放入 selected 交由主模型判断，切勿擅自做算术或按边界日期提前排除；
-   - **只有当你确认检索到的所有片段都与用户所问的主题、实体或前提完全无关（历史中不存在可回答该问题的记录）时**，才返回 {"selected":[],"noEvidence":true}。`;
+   - 凡是包含相关事实、数字、日期或可能有助于主模型核验的候选会话与 detailId，宁可放入 selected 交由主模型判断，切勿擅自做算术或按边界日期提前排除；
+   - **只有当你确认检索到的所有片段与冷箱都与用户所问的主题、实体或前提完全无关（历史中不存在可回答该问题的记录）时**，才返回 {"selected":[],"noEvidence":true}。`;
 
 interface DsToolCall {
   id: string;
@@ -1130,6 +1168,93 @@ export async function runAgenticRecall(opts: {
             role: 'tool',
             tool_call_id: tc.id,
             content: loaded ? loaded.text : '（外部细节快照不存在或不可访问）',
+          });
+        } else if (tc.function?.name === 'search_details') {
+          const subQ = String(args.query || q).trim().slice(0, 160);
+          const kindRaw = typeof args.kind === 'string' ? args.kind.trim() : '';
+          const kind = VALID_DETAIL_KINDS.has(kindRaw as BlockDetailKind) ? (kindRaw as BlockDetailKind) : null;
+          const lim = Math.max(1, Math.min(12, Number(args.limit) || 8));
+
+          const hits = searchBlockDetails(subQ, {
+            kind,
+            limit: lim,
+            excludeSessionId: excludeSid,
+            allowedSessionIds: allowedSessions,
+            allowCurrentSessionNodeIds: allowCurrentNodes,
+          });
+
+          const outLines: string[] = [];
+          for (let i = 0; i < hits.length; i += 1) {
+            const h = hits[i];
+            let entry = collectedBySession.get(h.sessionId);
+            if (!entry) {
+              const fTerms = new Set<string>();
+              addFocusTerms(fTerms, q);
+              addFocusTerms(fTerms, subQ);
+              entry = {
+                item: {
+                  chunkId: `${h.sessionId}:detail:${h.blockId}`,
+                  sessionId: h.sessionId,
+                  sessionTitle: h.sessionTitle,
+                  nodeId: h.nodeId || h.blockId,
+                  blockId: h.blockId,
+                  kind: 'message',
+                  snippet: h.snippet.slice(0, 88),
+                  score: Math.max(0.6, Math.min(1.45, 0.7 + h.score * 0.05)),
+                  matchType: 'fts',
+                  sourceDate: h.sourceDate || undefined,
+                },
+                hitNodeIds: new Set<string>(h.nodeId ? [h.nodeId] : []),
+                hitBlockIds: new Set<string>([h.blockId]),
+                focusTerms: fTerms,
+                readByAgent: false,
+                fallbackText: h.snippet,
+              };
+              const blk = getBlock(h.blockId);
+              if (blk?.userNodeId) entry.hitNodeIds.add(blk.userNodeId);
+              if (blk?.assistantNodeId) entry.hitNodeIds.add(blk.assistantNodeId);
+              collectedBySession.set(h.sessionId, entry);
+            } else {
+              entry.hitBlockIds.add(h.blockId);
+              const blk = getBlock(h.blockId);
+              if (blk?.userNodeId) entry.hitNodeIds.add(blk.userNodeId);
+              if (blk?.assistantNodeId) entry.hitNodeIds.add(blk.assistantNodeId);
+              addFocusTerms(entry.focusTerms, subQ);
+            }
+
+            const deltaBadge = h.matchedInDelta ? ' [状态变化命中]' : '';
+            const modeBadge = h.matchMode === 'relaxed'
+              ? ` [部分词匹配 ${h.matchedTerms ?? '?'}/${h.totalTerms ?? '?'}]`
+              : '';
+            const dateStr = h.sourceDate ? ` | ${h.sourceDate}` : '';
+            outLines.push(
+              `${i + 1}. [detailId=${h.detailId} | sessionId=${h.sessionId} | blockId=${h.blockId}${dateStr} | ${h.toolName} | ${h.title}]${deltaBadge}${modeBadge} ${h.snippet}`,
+            );
+          }
+
+          const strictCount = hits.filter((h) => h.matchMode === 'strict').length;
+          const relaxedCount = hits.length - strictCount;
+          const headerLine = hits.length
+            ? strictCount === 0
+              ? `[冷箱反查 query="${subQ}" | 精确全词命中: 0 条（全库无同时包含全部关键词的冷快照）；以下仅列最接近的 ${hits.length} 条部分词匹配]`
+              : `[冷箱反查 query="${subQ}" | 精确全词命中: ${strictCount} 条${relaxedCount ? ` + 部分词补充 ${relaxedCount} 条` : ''}]`
+            : '';
+
+          const step: RecallTraceStep = {
+            round: round + 1,
+            tool: 'search_details',
+            query: subQ,
+            hitCount: hits.length,
+          };
+          trace.push(step);
+          opts.onTrace?.(step);
+
+          messages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: outLines.length
+              ? `${headerLine}\n${outLines.join('\n')}`
+              : '（冷箱全文关键词反查精确全词命中 0 条；可换更短核心实体词或改用 search_history）',
           });
         } else {
           messages.push({ role: 'tool', tool_call_id: tc.id, content: '不支持的工具名称' });

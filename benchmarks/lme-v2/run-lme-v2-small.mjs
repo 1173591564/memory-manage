@@ -269,11 +269,11 @@ async function callChatCompletion({
 }
 
 const READER_VERIFY_SYSTEM_ADDENDUM =
-  '\n\nYou have read-only memory verification tools (`memory_read_detail`, `memory_read_block`, `memory_list_session_blocks`) ' +
-  'corresponding to the `sessionId`, `blockId`, and `detailId` links shown in the Memory context. ' +
-  'Only call them if a critical snippet is marked as truncated (`局部截断`), if a relevant `detailId` is unexpanded, ' +
-  'or if you suspect a flawed premise and want to verify against the 100% full original record (use `match` for fast full-text keyword verification, or `offset` to paginate). ' +
-  'When an evidence block is already marked complete (`完整呈现` / `已完整呈现`) and sufficient, answer directly without extra tool calls. ' +
+  '\n\nYou have 4 read-only memory verification tools (`memory_search_details`, `memory_read_detail`, `memory_read_block`, `memory_list_session_blocks`) ' +
+  'corresponding to the archived L3 cold snapshots and the `sessionId`, `blockId`, and `detailId` links shown in the Memory context. ' +
+  'Strategy: (1) If a relevant `detailId` is already present in the Memory context, prefer calling `memory_read_detail(detailId, match="...")` (100% full-text scan) or `offset=0` (clean full page/diff) FIRST instead of issuing broad searches; ' +
+  '(2) Call `memory_search_details(query)` with 2–4 concise entity keywords (never full sentences) when the Memory context is empty or missed the target page/dropdown/dialog — do NOT repeat more than 2 searches; if exact matches are 0 (`精确全词命中: 0 条`), inspect the closest page directly via `memory_read_detail` to verify or refute the premise; ' +
+  '(3) When an evidence block is already marked complete (`完整呈现` / `已完整呈现`) and directly answers the question, answer immediately without extra tool calls. ' +
   'Never fabricate information; always put your final answer inside \\boxed{}.';
 
 async function runReaderWithOptionalVerify({
@@ -359,12 +359,15 @@ async function runReaderWithOptionalVerify({
       }
       verifyCalls.push({
         round: round + 1,
+        name: fnName,
         tool: fnName,
+        args: parsedSummary,
         targetId: parsedSummary.detailId || parsedSummary.blockId || parsedSummary.sessionId || '',
+        query: parsedSummary.query || '',
         match: parsedSummary.match || '',
         offset: parsedSummary.offset ?? null,
         ok: Boolean(toolOut.ok),
-        totalMatches: toolOut.meta?.totalMatches ?? null,
+        totalMatches: toolOut.meta?.totalMatches ?? toolOut.meta?.count ?? null,
       });
       conv.push({
         role: 'tool',
@@ -373,6 +376,7 @@ async function runReaderWithOptionalVerify({
       });
     }
     verifyDurationSec += (performance.now() - t0) / 1000;
+    if (totalToolCalls >= maxToolCalls) break;
   }
 
   // Final synthesis turn without tools after exhausting verifyMaxRounds
@@ -436,6 +440,8 @@ function writeDomainSummary(domainOutDir, domain, mode, records, manifest, index
   };
   agg.recall_stats = {
     used_agentic_count: records.filter((r) => r.used_agentic).length,
+    detail_search_count: records.filter((r) => (r.detail_searches || 0) > 0).length,
+    total_detail_searches: records.reduce((s, r) => s + Number(r.detail_searches || 0), 0),
     detail_read_count: records.filter((r) => (r.detail_reads || 0) > 0).length,
     verify_question_count: records.filter((r) => (r.verify_call_count || 0) > 0).length,
     total_verify_calls: records.reduce((s, r) => s + Number(r.verify_call_count || 0), 0),
@@ -604,6 +610,7 @@ async function runSingleDomain(opts) {
         hits: t.hitCount ?? 0,
       }));
       const detailReads = traceSteps.filter((t) => t.tool === 'read_detail').length;
+      const detailSearches = traceSteps.filter((t) => t.tool === 'search_details').length;
 
       // 2. Build official reader messages
       const userParts = [
@@ -666,6 +673,7 @@ async function runSingleDomain(opts) {
         eval_function: q.eval_function,
         question_image: q.image || null,
         used_agentic: Boolean(recallRes.r.usedAgentic),
+        detail_searches: detailSearches,
         detail_reads: detailReads,
         recall_trace: traceSteps,
         recall_items: (recallRes.r.recallItems || []).length,
