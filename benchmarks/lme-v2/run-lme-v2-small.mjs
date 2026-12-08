@@ -76,7 +76,14 @@ function parseArgs(argv) {
     concurrency: 10,
     recallConcurrency: 6,
     readerModel: null,
+    readerBaseUrl: null,
+    readerApiKeyEnv: null,
+    readerTemperature: null,
+    readerTopP: null,
+    readerEnableThinking: null,
     judgeModel: null,
+    judgeBaseUrl: null,
+    judgeApiKeyEnv: null,
     reasoningEffort: 'none',
     maxTokens: 16384,
     readerVerify: false,
@@ -107,7 +114,15 @@ function parseArgs(argv) {
     else if (a === '--concurrency') opts.concurrency = Math.max(1, Number.parseInt(next(), 10) || 1);
     else if (a === '--recall-concurrency') opts.recallConcurrency = Math.max(1, Number.parseInt(next(), 10) || 1);
     else if (a === '--reader-model') opts.readerModel = next();
+    else if (a === '--reader-base-url') opts.readerBaseUrl = next();
+    else if (a === '--reader-api-key-env') opts.readerApiKeyEnv = next();
+    else if (a === '--reader-temperature') opts.readerTemperature = Number(next());
+    else if (a === '--reader-top-p') opts.readerTopP = Number(next());
+    else if (a === '--reader-enable-thinking') opts.readerEnableThinking = true;
+    else if (a === '--reader-disable-thinking') opts.readerEnableThinking = false;
     else if (a === '--judge-model') opts.judgeModel = next();
+    else if (a === '--judge-base-url') opts.judgeBaseUrl = next();
+    else if (a === '--judge-api-key-env') opts.judgeApiKeyEnv = next();
     else if (a === '--reasoning-effort') opts.reasoningEffort = next();
     else if (a === '--max-tokens') opts.maxTokens = Number.parseInt(next(), 10) || 16384;
     else if (a === '--reader-verify') opts.readerVerify = true;
@@ -126,7 +141,15 @@ function parseArgs(argv) {
   --cache-root <dir>               Persistent memory DB cache root
   --output-dir <dir>               Output directory for per_question.jsonl & metrics
   --reader-model <name>            Reader LLM model (default: env LME_V2_READER_MODEL or deepseek-flash)
+  --reader-base-url <url>          Optional separate Reader OpenAI-compatible base URL
+  --reader-api-key-env <ENV>       Optional env var name holding Reader API key (never pass raw secrets)
+  --reader-temperature <float>     Optional Reader temperature (auto 0.6 for Qwen models)
+  --reader-top-p <float>           Optional Reader top_p (auto 0.95 for Qwen models)
+  --reader-enable-thinking         Send enable_thinking=true (Qwen/SiliconFlow thinking mode)
+  --reader-disable-thinking        Send enable_thinking=false
   --judge-model <name>             Judge LLM model (default: env LME_V2_JUDGE_MODEL or deepseek-flash)
+  --judge-base-url <url>           Optional separate Judge OpenAI-compatible base URL
+  --judge-api-key-env <ENV>        Optional env var name holding Judge API key
   --reasoning-effort none|low|medium|high
   --reader-verify                  Enable read-only verify escape-hatch tools for the reader model
   --verify-max-rounds <n>          Max reader verify tool rounds (default: 3)
@@ -217,23 +240,33 @@ async function callChatCompletion({
   messages,
   maxTokens = 16384,
   reasoningEffort = 'none',
+  enableThinking = null,
   temperature,
+  topP,
   tools,
-  timeoutMs = 120_000,
+  timeoutMs = 360_000,
+  onRateLimit,
 }) {
-  if (!apiKey) throw new Error('Missing API key (set DEEPSEEK_API_KEY or OPENAI_API_KEY)');
+  if (!apiKey) throw new Error('Missing API key (set DEEPSEEK_API_KEY, OPENAI_API_KEY, or --reader-api-key-env)');
   const endpoint = baseUrl.endsWith('/v1') ? `${baseUrl}/chat/completions` : `${baseUrl}/v1/chat/completions`;
   const body = { model, messages, max_tokens: maxTokens };
-  if (reasoningEffort && reasoningEffort !== 'none') body.reasoning_effort = reasoningEffort;
-  else if (reasoningEffort === 'none') body.thinking = { type: 'disabled' };
-  if (typeof temperature === 'number') body.temperature = temperature;
+  if (typeof enableThinking === 'boolean') {
+    body.enable_thinking = enableThinking;
+  } else if (reasoningEffort && reasoningEffort !== 'none') {
+    body.reasoning_effort = reasoningEffort;
+  } else if (reasoningEffort === 'none') {
+    body.thinking = { type: 'disabled' };
+  }
+  if (typeof temperature === 'number' && Number.isFinite(temperature)) body.temperature = temperature;
+  if (typeof topP === 'number' && Number.isFinite(topP)) body.top_p = topP;
   if (Array.isArray(tools) && tools.length) {
     body.tools = tools;
     body.tool_choice = 'auto';
   }
 
   let lastErr = null;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  const maxAttempts = 6;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const resp = await fetch(endpoint, {
         method: 'POST',
@@ -246,15 +279,33 @@ async function callChatCompletion({
       });
       if (!resp.ok) {
         const txt = await resp.text().catch(() => '');
-        throw new Error(`HTTP ${resp.status}: ${txt.slice(0, 240)}`);
+        const err = new Error(`HTTP ${resp.status}: ${txt.slice(0, 240)}`);
+        if (resp.status === 429) {
+          const ra = Number(resp.headers.get('retry-after'));
+          if (Number.isFinite(ra) && ra > 0) err.retryAfterMs = Math.min(30_000, Math.round(ra * 1000));
+          onRateLimit?.();
+        }
+        throw err;
       }
       const data = await resp.json();
       const msg = data?.choices?.[0]?.message || {};
       const content = typeof msg.content === 'string' ? msg.content.trim() : '';
       const reasoningContent = typeof msg.reasoning_content === 'string' ? msg.reasoning_content : undefined;
       const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      const promptTokens = Number(data?.usage?.prompt_tokens || 0);
+      const cacheHit = Number(
+        data?.usage?.prompt_cache_hit_tokens
+          ?? data?.usage?.prompt_tokens_details?.cached_tokens
+          ?? 0,
+      );
+      const cacheMiss = Number(
+        data?.usage?.prompt_cache_miss_tokens
+          ?? Math.max(0, promptTokens - cacheHit),
+      );
       const usage = {
-        prompt_tokens: Number(data?.usage?.prompt_tokens || 0),
+        prompt_tokens: promptTokens,
+        prompt_cache_hit_tokens: cacheHit,
+        prompt_cache_miss_tokens: cacheMiss,
         completion_tokens: Number(data?.usage?.completion_tokens || 0),
         total_tokens: Number(data?.usage?.total_tokens || 0),
         reasoning_tokens: Number(data?.usage?.completion_tokens_details?.reasoning_tokens || 0),
@@ -262,7 +313,15 @@ async function callChatCompletion({
       return { content, reasoningContent, toolCalls, usage };
     } catch (err) {
       lastErr = err;
-      if (attempt < 3) await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      const msg = String(err?.message || err).slice(0, 160);
+      if (attempt < maxAttempts - 1) {
+        const isRateLimit = /\b429\b/.test(msg);
+        const delayMs = isRateLimit
+          ? (err?.retryAfterMs || Math.min(20_000, 2500 * Math.pow(2, attempt)))
+          : Math.min(12_000, 1000 * Math.pow(2, attempt));
+        console.warn(`[lme-v2][retry] model=${model} attempt=${attempt + 1}/${maxAttempts - 1} wait=${delayMs}ms err=${msg}`);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
     }
   }
   throw lastErr;
@@ -277,18 +336,32 @@ const READER_VERIFY_SYSTEM_ADDENDUM =
   'Never fabricate information; always put your final answer inside \\boxed{}.';
 
 async function runReaderWithOptionalVerify({
-  runtimeCfg,
+  readerBaseUrl,
+  readerApiKey,
   readerModel,
+  readerTemperature,
+  readerTopP,
+  readerEnableThinking,
   messages,
   maxTokens,
   reasoningEffort,
   readerVerify,
   verifyMaxRounds,
   verifyScope,
+  onRateLimit,
 }) {
-  const accUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, reasoning_tokens: 0 };
+  const accUsage = {
+    prompt_tokens: 0,
+    prompt_cache_hit_tokens: 0,
+    prompt_cache_miss_tokens: 0,
+    completion_tokens: 0,
+    total_tokens: 0,
+    reasoning_tokens: 0,
+  };
   const addUsage = (u) => {
     accUsage.prompt_tokens += Number(u?.prompt_tokens || 0);
+    accUsage.prompt_cache_hit_tokens += Number(u?.prompt_cache_hit_tokens || 0);
+    accUsage.prompt_cache_miss_tokens += Number(u?.prompt_cache_miss_tokens || 0);
     accUsage.completion_tokens += Number(u?.completion_tokens || 0);
     accUsage.total_tokens += Number(u?.total_tokens || 0);
     accUsage.reasoning_tokens += Number(u?.reasoning_tokens || 0);
@@ -296,12 +369,16 @@ async function runReaderWithOptionalVerify({
 
   if (!readerVerify) {
     const res = await callChatCompletion({
-      baseUrl: runtimeCfg.baseUrl,
-      apiKey: runtimeCfg.apiKey,
+      baseUrl: readerBaseUrl,
+      apiKey: readerApiKey,
       model: readerModel,
       messages,
       maxTokens,
       reasoningEffort,
+      enableThinking: readerEnableThinking,
+      temperature: readerTemperature,
+      topP: readerTopP,
+      onRateLimit,
     });
     addUsage(res.usage);
     return { content: res.content, usage: accUsage, verifyCalls: [], verifyDurationSec: 0 };
@@ -317,13 +394,17 @@ async function runReaderWithOptionalVerify({
     const allowTools = totalToolCalls < maxToolCalls;
     const t0 = performance.now();
     const res = await callChatCompletion({
-      baseUrl: runtimeCfg.baseUrl,
-      apiKey: runtimeCfg.apiKey,
+      baseUrl: readerBaseUrl,
+      apiKey: readerApiKey,
       model: readerModel,
       messages: conv,
       maxTokens,
       reasoningEffort,
+      enableThinking: readerEnableThinking,
+      temperature: readerTemperature,
+      topP: readerTopP,
       tools: allowTools ? MEMORY_VERIFY_TOOLS : undefined,
+      onRateLimit,
     });
     addUsage(res.usage);
 
@@ -387,30 +468,76 @@ async function runReaderWithOptionalVerify({
       'Synthesize all evidence already gathered above and output your final answer inside \\boxed{}.',
   });
   const finalRes = await callChatCompletion({
-    baseUrl: runtimeCfg.baseUrl,
-    apiKey: runtimeCfg.apiKey,
+    baseUrl: readerBaseUrl,
+    apiKey: readerApiKey,
     model: readerModel,
     messages: conv,
     maxTokens,
     reasoningEffort,
+    enableThinking: readerEnableThinking,
+    temperature: readerTemperature,
+    topP: readerTopP,
+    onRateLimit,
   });
   addUsage(finalRes.usage);
   return { content: finalRes.content, usage: accUsage, verifyCalls, verifyDurationSec };
 }
 
-function createSemaphore(limit) {
+function createSemaphore(initialLimit) {
+  let currentLimit = Math.max(1, initialLimit);
   let active = 0;
+  let cooldownUntil = 0;
+  let lastThrottleAt = 0;
+  let pumpTimer = null;
   const queue = [];
-  return async (fn) => {
-    if (active >= limit) await new Promise((res) => queue.push(res));
-    active += 1;
+
+  const pump = () => {
+    const now = Date.now();
+    if (now < cooldownUntil) {
+      if (!pumpTimer && queue.length) {
+        pumpTimer = setTimeout(() => {
+          pumpTimer = null;
+          pump();
+        }, Math.max(50, cooldownUntil - now));
+      }
+      return;
+    }
+    while (active < currentLimit && queue.length) {
+      active += 1;
+      const resolve = queue.shift();
+      resolve();
+    }
+  };
+
+  const sem = async (fn) => {
+    const waitMs = cooldownUntil - Date.now();
+    if (active >= currentLimit || waitMs > 0) {
+      await new Promise((res) => {
+        queue.push(res);
+        pump();
+      });
+    } else {
+      active += 1;
+    }
     try {
       return await fn();
     } finally {
       active -= 1;
-      if (queue.length) queue.shift()();
+      pump();
     }
   };
+
+  sem.onRateLimit = () => {
+    const now = Date.now();
+    if (now - lastThrottleAt < 4000) return;
+    lastThrottleAt = now;
+    const prev = currentLimit;
+    currentLimit = Math.max(6, Math.floor(currentLimit * 0.7));
+    cooldownUntil = Math.max(cooldownUntil, now + 3000);
+    console.warn(`[lme-v2][throttle] HTTP 429 -> concurrency ${prev} -> ${currentLimit} (cooldown 3s)`);
+  };
+
+  return sem;
 }
 
 function percentile(sorted, p) {
@@ -434,6 +561,8 @@ function writeDomainSummary(domainOutDir, domain, mode, records, manifest, index
   };
   agg.tokens = {
     prompt_tokens: records.reduce((s, r) => s + Number(r.usage?.prompt_tokens || 0), 0),
+    prompt_cache_hit_tokens: records.reduce((s, r) => s + Number(r.usage?.prompt_cache_hit_tokens || 0), 0),
+    prompt_cache_miss_tokens: records.reduce((s, r) => s + Number(r.usage?.prompt_cache_miss_tokens || 0), 0),
     completion_tokens: records.reduce((s, r) => s + Number(r.usage?.completion_tokens || 0), 0),
     reasoning_tokens: records.reduce((s, r) => s + Number(r.usage?.reasoning_tokens || 0), 0),
     total_tokens: records.reduce((s, r) => s + Number(r.usage?.total_tokens || 0), 0),
@@ -461,7 +590,36 @@ async function runSingleDomain(opts) {
   const { domain } = opts;
   const runtimeCfg = resolveRuntimeConfig();
   const readerModel = opts.readerModel || process.env.LME_V2_READER_MODEL || 'deepseek-flash';
+  const isQwenReader = /qwen/i.test(readerModel);
+  const readerBaseUrl = (
+    opts.readerBaseUrl
+    || process.env.LME_V2_READER_BASE_URL
+    || process.env.READER_BASE_URL
+    || runtimeCfg.baseUrl
+  ).replace(/\/+$/, '');
+  const readerApiKey = (
+    (opts.readerApiKeyEnv ? process.env[opts.readerApiKeyEnv] : '')
+    || process.env.LME_V2_READER_API_KEY
+    || process.env.READER_API_KEY
+    || runtimeCfg.apiKey
+  );
+  const readerTemperature = typeof opts.readerTemperature === 'number' && Number.isFinite(opts.readerTemperature)
+    ? opts.readerTemperature
+    : (isQwenReader ? 0.6 : undefined);
+  const readerTopP = typeof opts.readerTopP === 'number' && Number.isFinite(opts.readerTopP)
+    ? opts.readerTopP
+    : (isQwenReader ? 0.95 : undefined);
+  const readerEnableThinking = typeof opts.readerEnableThinking === 'boolean'
+    ? opts.readerEnableThinking
+    : (isQwenReader ? true : null);
+
   const judgeModel = opts.judgeModel || process.env.LME_V2_JUDGE_MODEL || 'deepseek-flash';
+  const judgeBaseUrl = (opts.judgeBaseUrl || process.env.LME_V2_JUDGE_BASE_URL || runtimeCfg.baseUrl).replace(/\/+$/, '');
+  const judgeApiKey = (
+    (opts.judgeApiKeyEnv ? process.env[opts.judgeApiKeyEnv] : '')
+    || process.env.LME_V2_JUDGE_API_KEY
+    || runtimeCfg.apiKey
+  );
   const { questions, sharedHaystackIds } = loadQuestionsAndHaystack(
     opts.dataRoot,
     domain,
@@ -499,7 +657,13 @@ async function runSingleDomain(opts) {
           cacheAlreadyBuilt: fs.existsSync(path.join(domainCacheDir, 'manifest.json')),
           outputDir: domainOutDir,
           readerModel,
+          readerBaseUrl,
+          readerApiKeyPresent: Boolean(readerApiKey),
+          readerEnableThinking,
+          readerTemperature: readerTemperature ?? null,
+          readerTopP: readerTopP ?? null,
           judgeModel,
+          judgeBaseUrl,
           reasoningEffort: opts.reasoningEffort,
           readerVerify: opts.readerVerify,
           verifyMaxRounds: opts.verifyMaxRounds,
@@ -560,6 +724,8 @@ async function runSingleDomain(opts) {
     : DOMAIN_SYSTEM_PROMPTS[domain];
 
   const records = new Array(questions.length);
+  const failedIds = [];
+  const logStep = questions.length > 50 ? 10 : 2;
   let doneCount = 0;
 
   await Promise.all(
@@ -572,142 +738,160 @@ async function runSingleDomain(opts) {
 
       const evalSessionId = `__lme_v2_eval_${q.id}__`;
 
-      // 1. Recall from mvp-3 memory engine
-      const recallRes = await recallSem(async () => {
-        const t0 = performance.now();
-        if (opts.mode === 'stage0') {
-          const s0 = await recallCrossSessionMemory({
+      try {
+        // 1. Recall from mvp-3 memory engine
+        const recallRes = await recallSem(async () => {
+          const t0 = performance.now();
+          if (opts.mode === 'stage0') {
+            const s0 = await recallCrossSessionMemory({
+              query: q.question,
+              excludeSessionId: evalSessionId,
+              allowedSessionIds,
+              exposeEscapeHatch: opts.readerVerify,
+            });
+            return {
+              r: {
+                recallBlock: s0.promptBlock || '',
+                recallItems: s0.items || [],
+                recallTrace: [],
+                usedAgentic: false,
+              },
+              durationSec: (performance.now() - t0) / 1000,
+            };
+          }
+          const r = await orchestrateCrossSessionRecall({
             query: q.question,
-            excludeSessionId: evalSessionId,
+            sessionId: evalSessionId,
+            recall: true,
             allowedSessionIds,
+            forceAgentic: opts.mode === 'agentic',
             exposeEscapeHatch: opts.readerVerify,
           });
-          return {
-            r: {
-              recallBlock: s0.promptBlock || '',
-              recallItems: s0.items || [],
-              recallTrace: [],
-              usedAgentic: false,
-            },
-            durationSec: (performance.now() - t0) / 1000,
-          };
+          return { r, durationSec: (performance.now() - t0) / 1000 };
+        });
+
+        const memText = recallRes.r.recallBlock || '';
+        const traceSteps = (recallRes.r.recallTrace || []).map((t) => ({
+          round: t.round,
+          tool: t.tool,
+          hits: t.hitCount ?? 0,
+        }));
+        const detailReads = traceSteps.filter((t) => t.tool === 'read_detail').length;
+        const detailSearches = traceSteps.filter((t) => t.tool === 'search_details').length;
+
+        // 2. Build official reader messages
+        const userParts = [
+          { type: 'text', text: `### Memory context:\n${memText || '(empty)'}` },
+          { type: 'text', text: `\n\n### Question to answer:\n${q.question}` },
+        ];
+        if (q.image && opts.includeImages) {
+          userParts.push({ type: 'image_url', image_url: { url: imageToDataUrl(opts.dataRoot, q.image) } });
         }
-        const r = await orchestrateCrossSessionRecall({
-          query: q.question,
-          sessionId: evalSessionId,
-          recall: true,
-          allowedSessionIds,
-          forceAgentic: opts.mode === 'agentic',
-          exposeEscapeHatch: opts.readerVerify,
+        const messages = [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: q.image && opts.includeImages ? userParts : userParts.map((p) => p.text).join('') },
+        ];
+
+        // 3. Reader LLM (+ optional read-only verify loop) & Official Scorer
+        const qaOut = await qaSem(async () => {
+          const { content, usage, verifyCalls, verifyDurationSec } = await runReaderWithOptionalVerify({
+            readerBaseUrl,
+            readerApiKey,
+            readerModel,
+            readerTemperature,
+            readerTopP,
+            readerEnableThinking,
+            messages,
+            maxTokens: opts.maxTokens,
+            reasoningEffort: opts.reasoningEffort,
+            readerVerify: opts.readerVerify,
+            verifyMaxRounds: opts.verifyMaxRounds,
+            verifyScope: { excludeSessionId: evalSessionId, allowedSessionIds },
+            onRateLimit: () => qaSem.onRateLimit(),
+          });
+          const scored = await scorePrediction({
+            evalFunction: q.eval_function,
+            questionText: q.question,
+            answerGold: q.answer,
+            responseRaw: content,
+            callJudge: async (judgeMessages) => {
+              for (let attempt = 0; attempt < 3; attempt += 1) {
+                const jr = await callChatCompletion({
+                  baseUrl: judgeBaseUrl,
+                  apiKey: judgeApiKey,
+                  model: judgeModel,
+                  messages: judgeMessages,
+                  maxTokens: 1024,
+                  reasoningEffort: 'none',
+                  temperature: 0,
+                  onRateLimit: () => qaSem.onRateLimit(),
+                });
+                if (jr.content && jr.content.trim()) return jr.content;
+                await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+              }
+              return '{"label": 0, "reason": "judge_empty_after_retry"}';
+            },
+          });
+          return { content, usage, verifyCalls, verifyDurationSec, scored };
         });
-        return { r, durationSec: (performance.now() - t0) / 1000 };
-      });
 
-      const memText = recallRes.r.recallBlock || '';
-      const traceSteps = (recallRes.r.recallTrace || []).map((t) => ({
-        round: t.round,
-        tool: t.tool,
-        hits: t.hitCount ?? 0,
-      }));
-      const detailReads = traceSteps.filter((t) => t.tool === 'read_detail').length;
-      const detailSearches = traceSteps.filter((t) => t.tool === 'search_details').length;
-
-      // 2. Build official reader messages
-      const userParts = [
-        { type: 'text', text: `### Memory context:\n${memText || '(empty)'}` },
-        { type: 'text', text: `\n\n### Question to answer:\n${q.question}` },
-      ];
-      if (q.image && opts.includeImages) {
-        userParts.push({ type: 'image_url', image_url: { url: imageToDataUrl(opts.dataRoot, q.image) } });
-      }
-      const messages = [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: q.image && opts.includeImages ? userParts : userParts.map((p) => p.text).join('') },
-      ];
-
-      // 3. Reader LLM (+ optional read-only verify loop) & Official Scorer
-      const qaOut = await qaSem(async () => {
-        const { content, usage, verifyCalls, verifyDurationSec } = await runReaderWithOptionalVerify({
-          runtimeCfg,
-          readerModel,
-          messages,
-          maxTokens: opts.maxTokens,
-          reasoningEffort: opts.reasoningEffort,
-          readerVerify: opts.readerVerify,
-          verifyMaxRounds: opts.verifyMaxRounds,
-          verifyScope: { excludeSessionId: evalSessionId, allowedSessionIds },
-        });
-        const scored = await scorePrediction({
-          evalFunction: q.eval_function,
-          questionText: q.question,
-          answerGold: q.answer,
-          responseRaw: content,
-          callJudge: async (judgeMessages) => {
-            for (let attempt = 0; attempt < 3; attempt += 1) {
-              const jr = await callChatCompletion({
-                baseUrl: runtimeCfg.baseUrl,
-                apiKey: runtimeCfg.apiKey,
-                model: judgeModel,
-                messages: judgeMessages,
-                maxTokens: 1024,
-                reasoningEffort: 'none',
-                temperature: 0,
-              });
-              if (jr.content && jr.content.trim()) return jr.content;
-              await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-            }
-            return '{"label": 0, "reason": "judge_empty_after_retry"}';
-          },
-        });
-        return { content, usage, verifyCalls, verifyDurationSec, scored };
-      });
-
-      const record = {
-        index: idx,
-        domain,
-        environment: q.environment,
-        question_id: q.id,
-        question_type: q.question_type,
-        category: CATEGORY_MAP[q.question_type],
-        is_abstention_problem: evalName(q.eval_function) === 'llm_abstention_checker',
-        eval_function: q.eval_function,
-        question_image: q.image || null,
-        used_agentic: Boolean(recallRes.r.usedAgentic),
-        detail_searches: detailSearches,
-        detail_reads: detailReads,
-        recall_trace: traceSteps,
-        recall_items: (recallRes.r.recallItems || []).length,
-        memory_context_chars: memText.length,
-        memory_query_duration_seconds: recallRes.durationSec,
-        verify_calls: qaOut.verifyCalls,
-        verify_call_count: qaOut.verifyCalls.length,
-        reader_verify_duration_seconds: qaOut.verifyDurationSec,
-        answer_gold: q.answer,
-        response_raw: qaOut.content,
-        response_parsed_boxed: qaOut.scored.parsedBoxed,
-        is_unknown: qaOut.scored.isUnknown,
-        score: qaOut.scored.scoreBool ? 1.0 : 0.0,
-        score_bool: qaOut.scored.scoreBool,
-        judge_reason: qaOut.scored.judgeReason,
-        usage: qaOut.usage,
-      };
-      records[idx] = record;
-      fs.appendFileSync(perQPath, `${JSON.stringify(record)}\n`);
-      doneCount += 1;
-      if (doneCount % 10 === 0 || doneCount === questions.length) {
-        const curOk = records.filter((r) => r?.score_bool).length;
-        console.log(
-          `[lme-v2][${domain}] ${doneCount}/${questions.length} done | acc=${((curOk / doneCount) * 100).toFixed(1)}% | last=${q.id}(${record.score_bool ? 'OK' : record.is_unknown ? 'UNK' : 'X'})`,
-        );
+        const record = {
+          index: idx,
+          domain,
+          environment: q.environment,
+          question_id: q.id,
+          question_type: q.question_type,
+          category: CATEGORY_MAP[q.question_type],
+          is_abstention_problem: evalName(q.eval_function) === 'llm_abstention_checker',
+          eval_function: q.eval_function,
+          question_image: q.image || null,
+          used_agentic: Boolean(recallRes.r.usedAgentic),
+          detail_searches: detailSearches,
+          detail_reads: detailReads,
+          recall_trace: traceSteps,
+          recall_items: (recallRes.r.recallItems || []).length,
+          memory_context_chars: memText.length,
+          memory_query_duration_seconds: recallRes.durationSec,
+          verify_calls: qaOut.verifyCalls,
+          verify_call_count: qaOut.verifyCalls.length,
+          reader_verify_duration_seconds: qaOut.verifyDurationSec,
+          answer_gold: q.answer,
+          response_raw: qaOut.content,
+          response_parsed_boxed: qaOut.scored.parsedBoxed,
+          is_unknown: qaOut.scored.isUnknown,
+          score: qaOut.scored.scoreBool ? 1.0 : 0.0,
+          score_bool: qaOut.scored.scoreBool,
+          judge_reason: qaOut.scored.judgeReason,
+          usage: qaOut.usage,
+        };
+        records[idx] = record;
+        fs.appendFileSync(perQPath, `${JSON.stringify(record)}\n`);
+        doneCount += 1;
+        if (doneCount % logStep === 0 || doneCount === questions.length) {
+          const curOk = records.filter((r) => r?.score_bool).length;
+          console.log(
+            `[lme-v2][${domain}] ${doneCount}/${questions.length} done | acc=${((curOk / doneCount) * 100).toFixed(1)}% | last=${q.id}(${record.score_bool ? 'OK' : record.is_unknown ? 'UNK' : 'X'})`,
+          );
+        }
+      } catch (err) {
+        failedIds.push(q.id);
+        console.error(`[lme-v2][${domain}][ERROR] q=${q.id}: ${String(err?.message || err).slice(0, 220)}`);
       }
     }),
   );
 
-  const agg = writeDomainSummary(domainOutDir, domain, opts.mode, records, manifest, indexStats);
+  const completedRecords = records.filter(Boolean);
+  const agg = writeDomainSummary(domainOutDir, domain, opts.mode, completedRecords, manifest, indexStats);
   console.log(
-    `[lme-v2][${domain}] DONE: overall=${(agg.overall.overall_full_set * 100).toFixed(2)}% | non-abs=${(agg.overall.overall_non_abstention_only * 100).toFixed(2)}% | abs=${(agg.overall.overall_abstention_only * 100).toFixed(2)}% | avgQuery=${agg.memory_query.avg_seconds.toFixed(2)}s`,
+    `[lme-v2][${domain}] DONE (${completedRecords.length}/${questions.length}): overall=${(agg.overall.overall_full_set * 100).toFixed(2)}% | non-abs=${(agg.overall.overall_non_abstention_only * 100).toFixed(2)}% | abs=${(agg.overall.overall_abstention_only * 100).toFixed(2)}% | avgQuery=${agg.memory_query.avg_seconds.toFixed(2)}s`,
   );
   mem.close();
+  if (failedIds.length > 0) {
+    console.error(
+      `[lme-v2][${domain}] WARNING: ${failedIds.length} question(s) failed and were omitted from per_question.jsonl (re-run with --resume to retry): ${failedIds.join(',')}`,
+    );
+    process.exit(2);
+  }
 }
 
 function runAllDomains(opts, rawArgv) {
@@ -749,6 +933,14 @@ function runAllDomains(opts, rawArgv) {
     avg_seconds: avgLatency,
     p50_seconds: percentile(durs, 0.5),
     p95_seconds: percentile(durs, 0.95),
+  };
+  combined.tokens = {
+    prompt_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.prompt_tokens || 0), 0),
+    prompt_cache_hit_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.prompt_cache_hit_tokens || 0), 0),
+    prompt_cache_miss_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.prompt_cache_miss_tokens || 0), 0),
+    completion_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.completion_tokens || 0), 0),
+    reasoning_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.reasoning_tokens || 0), 0),
+    total_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.total_tokens || 0), 0),
   };
   combined.lafs = lafsSummary;
   fs.writeFileSync(path.join(opts.outputDir, 'combined_metrics.json'), JSON.stringify(combined, null, 2));
