@@ -25,4 +25,5 @@ export * from './search.js';
 export * from './rag-recall.js';
 export * from './user-profile.js';
 export * from './agentic-recall.js';
+export * from './verify-tools.js';
 export * from './standalone.js';

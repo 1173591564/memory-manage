@@ -15,7 +15,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  MEMORY_VERIFY_TOOLS,
   computeSessionBlocks,
+  executeMemoryVerifyTool,
   exportAllProfileFacts,
   getBlock,
   hybridSearchChunks,
@@ -217,6 +219,94 @@ test('standalone memory-manage: full 4-tier write, recall, export/import & priva
     }
     assert.match(dAll, /DETAIL_HEAD_/);
     assert.match(dAll, /_DETAIL_TAIL_Z88/);
+
+    // 6b. Full-text exact `match` verification + structured snapshots formatting + exposeEscapeHatch=false + verify tools
+    const dmSnap = saveBlockDetail({
+      sessionId: sLong.id,
+      blockId: aLong.id,
+      nodeId: aLong.id,
+      kind: 'tool_call',
+      toolName: 'browser_a11y_snapshot',
+      title: 'Personalize Form dialog',
+      payload: {
+        trajectory_id: 't-snap-1',
+        page_title: 'Hardware Asset | ServiceNow',
+        url: 'https://demo.service-now.com/alm_hardware.do',
+        step_range: '1-2',
+        outcome: 'success',
+        snapshots: [
+          {
+            steps: [1],
+            url: 'https://demo.service-now.com/alm_hardware.do',
+            actions: ["click('personalize')"],
+            thought: 'Opened Personalize Form dialog.',
+            accessibility_tree: [
+              "RootWebArea 'Hardware Asset'",
+              "  dialog 'Personalize Form'",
+              "    checkbox 'Asset tag', checked",
+              "    checkbox 'Assigned to', checked",
+              "    option '2TB NVMe SSD [+$300.00]'",
+            ].join('\n'),
+          },
+        ],
+      },
+    });
+
+    // Full untruncated read must explicitly advertise completeness
+    const fullSnap = readBlockDetail(dmSnap.id, { maxChars: 4000 });
+    assert.ok(fullSnap);
+    assert.match(fullSnap.text, /已完整展示，无截断/);
+    assert.match(fullSnap.text, /checkbox 'Asset tag'/);
+
+    // Match hit & 0-match 100% full-scan proof
+    const matchHit = readBlockDetail(dmSnap.id, { match: 'SSD|300' });
+    assert.ok(matchHit && matchHit.verifiedFull === true && (matchHit.totalMatches ?? 0) >= 1);
+    assert.match(matchHit.text, /2TB NVMe SSD \[\+\$300\.00\]/);
+    assert.match(matchHit.text, /全文精确核验.*100%/);
+
+    const matchMiss = readBlockDetail(dmSnap.id, { match: 'Amortiz' });
+    assert.ok(matchMiss && matchMiss.verifiedFull === true && matchMiss.totalMatches === 0);
+    assert.match(matchMiss.text, /0 处 — 原件全文确无该关键词/);
+
+    // Block-level match hit & 0-match
+    const blkHit = readBlockFull(aLong.id, { part: 'assistant', match: tailMarker });
+    assert.ok(blkHit && blkHit.verifiedFull === true && (blkHit.totalMatches ?? 0) >= 1);
+    assert.match(blkHit.text, new RegExp(tailMarker));
+    const blkMiss = readBlockFull(aLong.id, { part: 'assistant', match: 'NO_SUCH_PHRASE_XYZ' });
+    assert.ok(blkMiss && blkMiss.verifiedFull === true && blkMiss.totalMatches === 0);
+
+    // exposeEscapeHatch=false must keep link & truncation notice WITHOUT leaking memory_read_* tool names
+    const recNoHatch = await orchestrateCrossSessionRecall({
+      query: 'PAGINATION_SPEC_ANCHOR_77 architecture plan',
+      sessionId: s3.id,
+      recall: true,
+      exposeEscapeHatch: false,
+    });
+    assert.match(recNoHatch.recallBlock, /link: sessionId=/);
+    assert.match(recNoHatch.recallBlock, /截断提示/);
+    assert.doesNotMatch(recNoHatch.recallBlock, /memory_read_block|memory_read_detail|memory_list_session_blocks/);
+
+    // executeMemoryVerifyTool: all 3 tools + scope isolation enforcement
+    assert.equal(MEMORY_VERIFY_TOOLS.length, 3);
+    const vList = executeMemoryVerifyTool('memory_list_session_blocks', { sessionId: sLong.id }, { allowedSessionIds: new Set([sLong.id]) });
+    assert.equal(vList.ok, true);
+    assert.match(vList.text, new RegExp(aLong.id));
+    assert.match(vList.text, new RegExp(dmSnap.id));
+
+    const vDet = executeMemoryVerifyTool('memory_read_detail', { detailId: dmSnap.id, match: 'Amortiz' }, { allowedSessionIds: new Set([sLong.id]) });
+    assert.equal(vDet.ok, true);
+    assert.equal(vDet.meta?.verifiedFull, true);
+    assert.equal(vDet.meta?.totalMatches, 0);
+
+    const vBlk = executeMemoryVerifyTool('memory_read_block', { blockId: aLong.id, part: 'assistant', match: tailMarker }, { allowedSessionIds: new Set([sLong.id]) });
+    assert.equal(vBlk.ok, true);
+    assert.equal(vBlk.meta?.verifiedFull, true);
+
+    // Out-of-scope session must be rejected across all 3 tools
+    const deniedScope = { allowedSessionIds: new Set([s1.id]) };
+    assert.equal(executeMemoryVerifyTool('memory_list_session_blocks', { sessionId: sLong.id }, deniedScope).ok, false);
+    assert.equal(executeMemoryVerifyTool('memory_read_detail', { detailId: dmSnap.id, match: 'SSD' }, deniedScope).ok, false);
+    assert.equal(executeMemoryVerifyTool('memory_read_block', { blockId: aLong.id }, deniedScope).ok, false);
 
     // 7. Physical privacy cleanup on session delete
     const detDir = path.join(mem.detailsDir, s2.id);

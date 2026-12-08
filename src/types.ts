@@ -137,6 +137,9 @@ export interface ReadBlockFullResult {
     sourceDate: string;
   }>;
   text: string;
+  verifiedFull?: boolean;
+  matchQuery?: string;
+  totalMatches?: number;
 }
 
 export interface ReadBlockDetailResult {
@@ -147,6 +150,9 @@ export interface ReadBlockDetailResult {
   shownEnd: number;
   hasMore: boolean;
   nextOffset: number | null;
+  verifiedFull?: boolean;
+  matchQuery?: string;
+  totalMatches?: number;
 }
 
 export interface SessionBlockIndexEntry {

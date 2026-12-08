@@ -10,7 +10,7 @@
  *   3. 严格采纳拒答与去噪：子代理确认 `noEvidence: true` 时返回空召回，不再将未精排的粗排噪音倒灌给主模型；
  *   4. 硬安全预算：最多 4 轮、10 次工具调用、24 秒超时、支持已压缩当前会话水位线前节点按需召回、异常 fail-open 回退 Stage 0。
  */
-import { getConfig } from './host.js';
+import { getConfig, getDb } from './host.js';
 import { errorMessage, isAbortError } from './errors.js';
 import { isComplexHistoryQuery, recallCrossSessionMemory, shouldEscalateFromStage0 } from './rag-recall.js';
 import { hybridSearchChunks, type SearchChunkHit } from './search.js';
@@ -24,7 +24,7 @@ import type { ChatNode, ProfileRecallItem, RecallItem, RecallTraceStep } from '.
 const MAX_ROUNDS = 4;
 const MAX_TOOL_CALLS = 10;
 const TOTAL_TIMEOUT_MS = 24_000;
-const TOTAL_PROMPT_BUDGET = 18_000;
+const TOTAL_PROMPT_BUDGET = 20_000;
 
 function agenticRecallModel(): string {
   return (process.env.AGENTIC_RECALL_MODEL || 'deepseek-flash').trim() || 'deepseek-flash';
@@ -84,12 +84,15 @@ const AGENT_TOOLS = [
     type: 'function',
     function: {
       name: 'read_detail',
-      description: '按 detailId 懒加载某条历史问答 Block 挂载的 Tier 3 外部细节冷快照（联网搜索 URL/来源、MCP/工具原始输出、历史附件原文或工作台数据）。仅在某轮标注了外部细节指针且确实需要核对细节时调用。',
+      description: '按 detailId 懒加载某条历史问答 Block 挂载的 Tier 3 外部细节冷快照（联网搜索 URL/来源、MCP/工具原始输出、网页无障碍树快照、历史附件原文或工作台数据）。支持 focus 居中截取、offset/limit 精确翻页，或传 match 对原件 100% 全文核验关键词是否存在。',
       parameters: {
         type: 'object',
         properties: {
           detailId: { type: 'string', description: 'read_session 返回的 detailId（形如 dt-...）' },
-          focus: { type: 'string', description: '可选关注关键词，用于居中截取超长外部输出' },
+          focus: { type: 'string', description: '可选关注关键词（未传 offset/match 时用于居中截取超长外部输出）' },
+          offset: { type: 'integer', minimum: 0, description: '可选精确分页起始字符偏移量（传 0 从头看，或传 nextOffset 续读）' },
+          limit: { type: 'integer', minimum: 500, maximum: 6000, description: '可选单次最多读取字符数（默认 4000，最大 6000）' },
+          match: { type: 'string', description: '可选全文精确核验关键词（大小写不敏感，支持 | 分隔多词）；100% 扫描原件并返回命中数与上下文行，适合查具体选项/数字或证伪假前提' },
         },
         required: ['detailId'],
       },
@@ -105,11 +108,11 @@ const AGENT_SYSTEM_PROMPT = `你是 Workbot 的跨会话历史记忆「图书管
    - 若涉及相对时间（如「上个月 / 最近两周 / 今年」），结合今天日期推算宽松的 dateFrom/dateTo（多留 7 天缓冲）；
    - 若涉及两跳事件（如「看医生前一天几点睡的」），第一轮先定位锚点事件拿到准确日期，第二轮再带日期窗查关联事件；
    - 若追问助手曾给出的表格、清单、排班或方案，请在 search_history 传 role="all" 或 "assistant"，并对命中的长会话调用 read_session 核对尾轮终版。
-2. 审阅返回的带日期片段：若某候选会话可能藏有跨轮细节、长表格或修订版，用 read_session 精读确认；若 read_session 中提示某轮挂有「外部细节指针 (detailId=...)」且用户正追问具体网页链接、MCP/工具原始返回、附件内容或工作台数据，再调用 read_detail 按需打开；确认足够后立刻结束工具调用。
-3. **最终只输出单个合法 JSON 对象（严禁 Markdown 代码块围栏、严禁长篇散文总结、严禁自行算加减或下最终结论）**：
+2. 审阅返回的带日期片段：若某候选会话可能藏有跨轮细节、长表格或修订版，用 read_session 精读确认；若 read_session 中提示某轮挂有「外部细节指针 (detailId=...)」且用户正追问具体网页链接、页面元素/选项、MCP/工具原始返回、附件内容或工作台数据，再调用 read_detail 按需打开（超长快照可用 offset 翻页或用 match 做 100% 全文关键词核验）；确认足够后立刻结束工具调用。
+3. **最终只输出单个合法 JSON 对象（严禁 Markdown 代码块围栏、严禁长篇散文总结、严禁自行算加减或下最终结论、严禁编造不存在的 sessionId/blockId/detailId — 程序只信任你返回的真实编号并直接从原件搬运）**：
    {"selected":[{"sessionId":"最相关会话的sessionId","blockIds":["可选命中blockId"],"detailIds":["可选相关detailId"],"focus":"可选：1-4个核心关键词便于定位原话"}],"noEvidence":false}
 4. 筛选准则：
-   - 按相关程度从高到低排列 selected（最多 10 条），**剔除明显无关的检索噪音会话**；
+   - 按相关程度从高到低排列 selected（最多 10 条），**剔除明显无关的检索噪音会话与无效 detailId**；
    - 凡是包含相关事实、数字、日期或可能有助于主模型核验的候选会话，宁可放入 selected 交由主模型判断，切勿擅自做算术或按边界日期提前排除；
    - **只有当你确认检索到的所有片段都与用户所问的主题、实体或前提完全无关（历史中不存在可回答该问题的记录）时**，才返回 {"selected":[],"noEvidence":true}。`;
 
@@ -170,9 +173,12 @@ interface CollectedDetailEvidence {
   sessionId: string;
   blockId: string;
   text: string;
+  segments: Array<{ key: string; text: string }>;
   totalChars: number;
   hasMore: boolean;
   nextOffset: number | null;
+  verifiedFull?: boolean;
+  totalMatches?: number;
 }
 
 function buildRecallItemFromHit(h: SearchChunkHit): RecallItem {
@@ -479,6 +485,29 @@ function parseAgentSelection(
     const seen = new Set<string>();
     const pickedDetails: string[] = [];
     const seenDetails = new Set<string>();
+    let explicitDetailFieldProvided = Array.isArray(parsed.detailIds);
+
+    const isValidDetailId = (did: string): boolean => {
+      if (!did || !/^[\w-]+$/.test(did)) return false;
+      if (collectedDetails.has(did)) return true;
+      try {
+        const row = getDb().get('blockDetails', { id: did }) as Record<string, unknown> | null;
+        if (!row || typeof row.sessionId !== 'string') return false;
+        return canUseSession(row.sessionId);
+      } catch {
+        return false;
+      }
+    };
+
+    if (Array.isArray(parsed.detailIds)) {
+      for (const rawDid of parsed.detailIds) {
+        const did = String(rawDid || '').trim();
+        if (did && !seenDetails.has(did) && isValidDetailId(did)) {
+          seenDetails.add(did);
+          pickedDetails.push(did);
+        }
+      }
+    }
 
     if (rawList) {
       for (const item of rawList) {
@@ -493,10 +522,13 @@ function parseAgentSelection(
           sid = String(rec.sessionId || rec.id || '').trim();
           focus = String(rec.focus || '').trim();
           if (Array.isArray(rec.blockIds)) blockIds = rec.blockIds.map((x) => String(x || '').trim()).filter(Boolean);
-          if (Array.isArray(rec.detailIds)) detailIds = rec.detailIds.map((x) => String(x || '').trim()).filter(Boolean);
+          if (Array.isArray(rec.detailIds)) {
+            explicitDetailFieldProvided = true;
+            detailIds = rec.detailIds.map((x) => String(x || '').trim()).filter(Boolean);
+          }
         }
         for (const did of detailIds) {
-          if (did && !seenDetails.has(did)) {
+          if (did && !seenDetails.has(did) && isValidDetailId(did)) {
             seenDetails.add(did);
             pickedDetails.push(did);
           }
@@ -510,12 +542,15 @@ function parseAgentSelection(
       }
     }
 
-    // 凡子代理已用 read_detail 查过的外部细节且属于已选会话，一并带给主模型
-    const selectedSids = new Set(resolved.map((e) => e.item.sessionId));
-    for (const d of collectedDetails.values()) {
-      if (selectedSids.has(d.sessionId) && !seenDetails.has(d.detailId)) {
-        seenDetails.add(d.detailId);
-        pickedDetails.push(d.detailId);
+    // 若管理员在 JSON 中未显式提供 detailIds（或提供的均无效），才自动补齐所选会话中已读过的外部细节；
+    // 若管理员已显式指定有效 detailIds，则尊重其筛选，绝不把已排查排除的噪音箱子硬塞给主模型。
+    if (!explicitDetailFieldProvided || pickedDetails.length === 0) {
+      const selectedSids = new Set(resolved.map((e) => e.item.sessionId));
+      for (const d of collectedDetails.values()) {
+        if (selectedSids.has(d.sessionId) && !seenDetails.has(d.detailId)) {
+          seenDetails.add(d.detailId);
+          pickedDetails.push(d.detailId);
+        }
       }
     }
 
@@ -574,6 +609,7 @@ export async function runAgenticRecall(opts: {
   maxRounds?: number;
   maxToolCalls?: number;
   timeoutMs?: number;
+  exposeEscapeHatch?: boolean;
   signal?: AbortSignal;
   onTrace?: (step: RecallTraceStep) => void;
 }): Promise<AgenticRecallResult | null> {
@@ -1028,25 +1064,58 @@ export async function runAgenticRecall(opts: {
         } else if (tc.function?.name === 'read_detail') {
           const detailId = String(args.detailId || '').trim();
           const focus = String(args.focus || '').trim();
+          const match = typeof args.match === 'string' ? args.match.trim().slice(0, 160) : '';
+          const rawOff = args.offset !== undefined && args.offset !== null && args.offset !== '' ? Number(args.offset) : NaN;
+          const offset = Number.isFinite(rawOff) && rawOff >= 0 ? Math.floor(rawOff) : undefined;
+          const rawLim = args.limit !== undefined && args.limit !== null && args.limit !== '' ? Number(args.limit) : NaN;
+          const limit = Number.isFinite(rawLim) && rawLim > 0 ? Math.max(500, Math.min(6000, Math.floor(rawLim))) : 4000;
           const loaded = detailId
             ? readBlockDetail(detailId, {
-                focus,
-                maxChars: 4000,
+                focus: focus || undefined,
+                offset,
+                limit,
+                maxChars: limit,
+                match: match || undefined,
                 excludeSessionId: excludeSid,
                 allowedSessionIds: allowedSessions,
                 allowCurrentSessionNodeIds: allowCurrentNodes,
               })
             : null;
           if (loaded) {
-            collectedDetails.set(loaded.meta.id, {
-              detailId: loaded.meta.id,
-              sessionId: loaded.meta.sessionId,
-              blockId: loaded.meta.blockId,
-              text: loaded.text,
-              totalChars: loaded.totalChars,
-              hasMore: loaded.hasMore,
-              nextOffset: loaded.nextOffset,
-            });
+            const segKey = match
+              ? `match:${match.toLowerCase()}`
+              : offset !== undefined
+                ? `off:${offset}:${limit}`
+                : `focus:${focus.toLowerCase()}`;
+            const prev = collectedDetails.get(loaded.meta.id);
+            if (prev) {
+              if (!prev.segments.some((sg) => sg.key === segKey)) {
+                prev.segments.push({ key: segKey, text: loaded.text });
+              }
+              let merged = prev.segments.map((sg) => sg.text).join('\n\n');
+              if (merged.length > 8000) merged = `${merged.slice(0, 7999)}…`;
+              prev.text = merged;
+              prev.totalChars = loaded.totalChars;
+              prev.hasMore = loaded.hasMore;
+              prev.nextOffset = loaded.nextOffset;
+              if (loaded.verifiedFull) {
+                prev.verifiedFull = true;
+                prev.totalMatches = loaded.totalMatches;
+              }
+            } else {
+              collectedDetails.set(loaded.meta.id, {
+                detailId: loaded.meta.id,
+                sessionId: loaded.meta.sessionId,
+                blockId: loaded.meta.blockId,
+                text: loaded.text,
+                segments: [{ key: segKey, text: loaded.text }],
+                totalChars: loaded.totalChars,
+                hasMore: loaded.hasMore,
+                nextOffset: loaded.nextOffset,
+                verifiedFull: loaded.verifiedFull,
+                totalMatches: loaded.totalMatches,
+              });
+            }
           }
           const step: RecallTraceStep = {
             round: round + 1,
@@ -1091,15 +1160,16 @@ export async function runAgenticRecall(opts: {
       };
     }
 
+    const exposeEscapeHatch = opts.exposeEscapeHatch !== false;
     const finalEntries = selection.selected;
     const lines: string[] = [
-      '【跨会话深度检索证据】系统已通过多步历史检索筛选出以下高相关历史会话原文（每条均标明真实记录日期；若不同日期存在变更请以较新日期为准；同一事件被多次提及请勿重复计数；请直接依据下方原始对话独立核对所有数字、日期、加减计算与前提是否成立；若下方原文仍不包含所需信息，请如实说明）：',
+      '【跨会话深度检索证据】系统已通过多步历史检索筛选出以下高相关历史会话原文（每条均标明真实记录日期、原件链接坐标与完整/截断状态；若不同日期存在变更请以较新日期为准；同一事件被多次提及请勿重复计数；请直接依据下方原始对话独立核对所有数字、日期、加减计算与前提是否成立；若某证据标注「局部截断」，切勿仅凭残缺片段断言某项不存在）：',
     ];
     let budget = TOTAL_PROMPT_BUDGET;
     const detailReserve = selection.selectedDetailIds.length
-      ? Math.min(4200, selection.selectedDetailIds.length * 2200)
+      ? Math.min(8800, selection.selectedDetailIds.length * 4200)
       : 0;
-    let sessionBudget = Math.max(2400, budget - detailReserve);
+    let sessionBudget = Math.max(4000, budget - detailReserve);
     const acceptedItems: RecallItem[] = [];
     const perRestFloor = Math.min(1800, Math.floor(sessionBudget / Math.max(1, finalEntries.length * 1.3)));
 
@@ -1109,20 +1179,30 @@ export async function runAgenticRecall(opts: {
       const entry = finalEntries[i];
       const it = entry.item;
       const dateTag = it.sourceDate ? `[${it.sourceDate}] ` : '';
-      const head = `\n[证据${i + 1} · ${dateTag}《${it.sessionTitle}》]\n`;
-      const room = sessionBudget - head.length;
-      if (room < 120 && i > 0) break;
+      const primaryBid = it.blockId || [...entry.hitBlockIds][0] || '';
+      const estHeadLen = 110 + (it.sessionTitle?.length || 0) + it.sessionId.length + primaryBid.length;
+      const estRoom = sessionBudget - estHeadLen;
+      if (estRoom < 120 && i > 0) break;
 
       const reserveForRest = (finalEntries.length - 1 - i) * perRestFloor;
       const entryCap = Math.min(
-        room,
+        Math.max(120, estRoom),
         entry.readByAgent ? 5600 : 3800,
-        Math.max(perRestFloor, room - reserveForRest),
+        Math.max(perRestFloor, estRoom - reserveForRest),
       );
       const nodeScope = it.sessionId === excludeSid ? allowCurrentNodes : null;
       const rendered = renderSessionEvidenceWithMeta(it.sessionId, entry, Math.max(120, entryCap), nodeScope);
       const body = rendered.text.trim();
       if (!body) continue;
+
+      const isTrunc = rendered.truncatedBlocks.size > 0 || body.length > Math.max(120, estRoom);
+      const statusBadge = isTrunc
+        ? '局部截断（未展示全貌，切勿凭局部断言某项不存在）'
+        : '完整呈现';
+      const linkTag = `link: sessionId=${it.sessionId}${primaryBid ? ` blockId=${primaryBid}` : ''}`;
+      const head = `\n[证据${i + 1} · ${dateTag}《${it.sessionTitle}》 | ${linkTag} | ${statusBadge}]\n`;
+      const room = sessionBudget - head.length;
+      if (room < 120 && i > 0) break;
 
       if (body.length > room && rendered.truncatedBlocks.size === 0) {
         const fbBid = [...entry.hitBlockIds][0] || it.blockId || (it.nodeId ? resolveNodeBlockId(it.sessionId, it.nodeId) : null);
@@ -1135,7 +1215,13 @@ export async function runAgenticRecall(opts: {
           .slice(0, 4)
           .map(([bid, chars]) => `blockId=${bid}（共 ${chars} 字）`)
           .join('，');
-        footers.push(`[截断提示: ${truncList} — 如需完整原文做精细规划，可调用 memory_read_block(blockId, offset=0) 分页读全]`);
+        if (exposeEscapeHatch) {
+          footers.push(
+            `[截断提示: ${truncList} — 如需完整原文或核验，可调用 memory_read_block(blockId, offset=0 或 match="关键词")，或调 memory_list_session_blocks(sessionId="${it.sessionId}") 查看同会话目录]`,
+          );
+        } else {
+          footers.push(`[截断提示: ${truncList}，以上为局部截取，未展示完整内容，切勿凭局部断言某项不存在]`);
+        }
       }
       // 仅收集本条命中 Block 上尚未被图书管理员展开的 Tier 3 外部细节指针
       const candidateBlockIds = new Set<string>([
@@ -1154,9 +1240,9 @@ export async function runAgenticRecall(opts: {
         }
         if (unexpandedDetails.length >= 4) break;
       }
-      if (unexpandedDetails.length) {
+      if (unexpandedDetails.length && exposeEscapeHatch) {
         footers.push(
-          `[未展开外部细节: ${unexpandedDetails.map((d) => `detailId=${d.id}(${d.toolName}:${d.title.slice(0, 30)})`).join(' ; ')} — 可调 memory_read_detail 读取]`,
+          `[未展开外部细节: ${unexpandedDetails.map((d) => `detailId=${d.id}(${d.toolName}:${d.title.slice(0, 30)})`).join(' ; ')} — 可调 memory_read_detail(detailId, offset=0 或 match="关键词") 读取核验]`,
         );
       }
 
@@ -1171,13 +1257,13 @@ export async function runAgenticRecall(opts: {
       acceptedItems.push(it);
     }
 
-    // 按需注入被图书管理员明确选中的 Tier 3 外部细节冷快照（已强制携带非实时标签）
+    // 按需注入被图书管理员明确选中的 Tier 3 外部细节冷快照（已强制携带非实时标签与原件链接）
     for (const did of selection.selectedDetailIds) {
       if (budget < 240) break;
       const cached = collectedDetails.get(did) || (() => {
         const r = readBlockDetail(did, {
           focus: q,
-          maxChars: Math.min(3600, budget - 32),
+          maxChars: Math.min(4400, budget - 32),
           excludeSessionId: excludeSid,
           allowedSessionIds: allowedSessions,
           allowCurrentSessionNodeIds: allowCurrentNodes,
@@ -1188,19 +1274,30 @@ export async function runAgenticRecall(opts: {
               sessionId: r.meta.sessionId,
               blockId: r.meta.blockId,
               text: r.text,
+              segments: [{ key: 'lazy', text: r.text }],
               totalChars: r.totalChars,
               hasMore: r.hasMore,
               nextOffset: r.nextOffset,
+              verifiedFull: r.verifiedFull,
+              totalMatches: r.totalMatches,
             }
           : null;
       })();
       if (!cached) continue;
-      const detHead = '\n[外部细节证据]\n';
+      const estDetHeadLen = 130 + cached.sessionId.length + cached.blockId.length + did.length;
+      const detOver = cached.hasMore || cached.text.length > Math.max(160, budget - estDetHeadLen);
+      const detStatus = cached.verifiedFull
+        ? `已全文核验（共 ${cached.totalChars} 字）`
+        : detOver
+          ? `局部截断（共 ${cached.totalChars} 字，未展示全貌）`
+          : `已完整呈现（共 ${cached.totalChars} 字，无截断）`;
+      const detHead = `\n[外部细节证据 | link: sessionId=${cached.sessionId} blockId=${cached.blockId} detailId=${did} | ${detStatus}]\n`;
       const room = budget - detHead.length;
       if (room < 160) break;
-      const detOver = cached.hasMore || cached.text.length > room;
       const detNote = detOver
-        ? `\n[外部细节截断提示: detailId=${did} 原文共 ${cached.totalChars} 字；如需剩余内容可调 memory_read_detail(detailId="${did}", offset=${cached.nextOffset ?? 0}) 分页读全]`
+        ? exposeEscapeHatch
+          ? `\n[外部细节截断提示: detailId=${did} 原文共 ${cached.totalChars} 字；可调 memory_read_detail(detailId="${did}", offset=${cached.nextOffset ?? 0} 或 match="关键词") 核验/翻页读全]`
+          : `\n[外部细节截断提示: detailId=${did} 原文共 ${cached.totalChars} 字，以上为局部截取，未展示完整内容，切勿凭局部断言某项不存在]`
         : '';
       const detBodyRoom = detNote && room > detNote.length + 80 ? room - detNote.length : room;
       const clippedDet = cached.text.length > detBodyRoom ? `${cached.text.slice(0, detBodyRoom - 1)}…` : cached.text;
@@ -1264,6 +1361,7 @@ export async function orchestrateCrossSessionRecall(opts: {
   sessionId: string;
   recall: boolean;
   forceAgentic?: boolean;
+  exposeEscapeHatch?: boolean;
   allowCurrentSessionNodeIds?: ReadonlySet<string> | null;
   allowedSessionIds?: ReadonlySet<string> | null;
   nowMs?: number;
@@ -1321,6 +1419,7 @@ export async function orchestrateCrossSessionRecall(opts: {
           allowCurrentSessionNodeIds: opts.allowCurrentSessionNodeIds,
           allowedSessionIds: opts.allowedSessionIds,
           nowMs: opts.nowMs,
+          exposeEscapeHatch: opts.exposeEscapeHatch,
           signal: opts.signal,
           onTrace: opts.onTrace,
         });
@@ -1344,6 +1443,7 @@ export async function orchestrateCrossSessionRecall(opts: {
           allowCurrentSessionNodeIds: opts.allowCurrentSessionNodeIds,
           allowedSessionIds: opts.allowedSessionIds,
           nowMs: opts.nowMs,
+          exposeEscapeHatch: opts.exposeEscapeHatch,
         });
         if (recalled.items.length && recalled.promptBlock) {
           recallItems = recalled.items;
@@ -1364,6 +1464,7 @@ export async function orchestrateCrossSessionRecall(opts: {
             allowCurrentSessionNodeIds: opts.allowCurrentSessionNodeIds,
             allowedSessionIds: opts.allowedSessionIds,
             nowMs: opts.nowMs,
+            exposeEscapeHatch: opts.exposeEscapeHatch,
             signal: opts.signal,
             onTrace: opts.onTrace,
           });

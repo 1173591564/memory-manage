@@ -545,10 +545,147 @@ function formatDetailPayloadForModel(meta: BlockDetailMeta, rawJson: string): st
       }
       return parts.join('\n');
     }
+    if (Array.isArray(data.snapshots)) {
+      const lines: string[] = [];
+      const metaHeader = [
+        data.trajectory_id ? `trajectory=${String(data.trajectory_id)}` : '',
+        data.page_title ? `page=${String(data.page_title)}` : '',
+        data.url ? `url=${String(data.url)}` : '',
+        data.step_range ? `steps=${String(data.step_range)}` : '',
+        data.outcome ? `outcome=${String(data.outcome)}` : '',
+      ].filter(Boolean);
+      if (metaHeader.length) lines.push(metaHeader.join(' | '));
+      for (let i = 0; i < data.snapshots.length; i += 1) {
+        const snap = data.snapshots[i] as Record<string, unknown>;
+        if (!snap || typeof snap !== 'object') continue;
+        const stepsStr = Array.isArray(snap.steps) ? snap.steps.join(',') : String(snap.steps ?? i);
+        lines.push(`\n--- Snapshot #${i + 1} (steps: ${stepsStr}) ---`);
+        if (snap.url) lines.push(`URL: ${String(snap.url)}`);
+        if (Array.isArray(snap.actions) && snap.actions.length) {
+          lines.push(`Actions: ${snap.actions.map((a) => String(a)).join(' ; ')}`);
+        }
+        if (snap.thought) lines.push(`Thought: ${String(snap.thought)}`);
+        const bodyField = snap.accessibility_tree ?? snap.text ?? snap.content;
+        if (typeof bodyField === 'string' && bodyField.trim()) {
+          lines.push(bodyField);
+        }
+      }
+      if (lines.length) return lines.join('\n');
+    }
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      const entries = Object.entries(data);
+      const hasMultilineStr = entries.some(([, v]) => typeof v === 'string' && v.includes('\n'));
+      if (hasMultilineStr) {
+        const parts: string[] = [];
+        for (const [k, v] of entries) {
+          if (v === undefined || v === null || v === '') continue;
+          if (typeof v === 'string') {
+            parts.push(v.includes('\n') ? `${k}:\n${v}` : `${k}: ${v}`);
+          } else {
+            parts.push(`${k}: ${JSON.stringify(v)}`);
+          }
+        }
+        if (parts.length) return parts.join('\n');
+      }
+    }
     return rawJson;
   } catch {
     return rawJson;
   }
+}
+
+function escapeRegExpLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchFullTextLines(
+  text: string,
+  rawQuery: string,
+  opts?: { contextLines?: number; maxMatches?: number; maxChars?: number },
+): { query: string; totalMatches: number; shownMatches: number; body: string } {
+  const query = String(rawQuery || '').trim().slice(0, 160);
+  const terms = [...new Set(query.split('|').map((t) => t.trim()).filter(Boolean))];
+  const totalChars = text.length;
+  if (!terms.length) {
+    return {
+      query,
+      totalMatches: 0,
+      shownMatches: 0,
+      body: `[全文精确核验 · 100% 已扫描（共 ${totalChars} 字）| 空关键词]`,
+    };
+  }
+  const re = new RegExp(terms.map(escapeRegExpLiteral).join('|'), 'i');
+  const lines = text.split(/\r?\n/);
+  const matchedIndices: number[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (re.test(lines[i])) matchedIndices.push(i);
+  }
+  const totalMatches = matchedIndices.length;
+  const maxMatches = Math.max(1, Math.min(50, Math.floor(Number(opts?.maxMatches ?? 25)) || 25));
+  const ctx = Math.max(0, Math.min(5, Number.isFinite(Number(opts?.contextLines)) ? Math.floor(Number(opts!.contextLines)) : 2));
+  const maxChars = Math.max(500, Math.min(16_000, Math.floor(Number(opts?.maxChars ?? 8000)) || 8000));
+
+  if (totalMatches === 0) {
+    const previewBudget = Math.min(600, Math.max(200, maxChars - 220));
+    const headPreview = text.slice(0, previewBudget).trim();
+    return {
+      query,
+      totalMatches: 0,
+      shownMatches: 0,
+      body: [
+        `[全文精确核验 · 100% 已扫描（共 ${totalChars} 字 / ${lines.length} 行）| 匹配 "${query}": 0 处 — 原件全文确无该关键词]`,
+        headPreview ? `[原件头部结构预览（确认文件归属）]\n${headPreview}${totalChars > previewBudget ? '\n…' : ''}` : '',
+      ].filter(Boolean).join('\n'),
+    };
+  }
+
+  const picked = matchedIndices.slice(0, maxMatches);
+  const spans: Array<[number, number]> = [];
+  for (const idx of picked) {
+    const start = Math.max(0, idx - ctx);
+    const end = Math.min(lines.length - 1, idx + ctx);
+    const prev = spans[spans.length - 1];
+    if (prev && start <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      spans.push([start, end]);
+    }
+  }
+
+  const headerLine = `[全文精确核验 · 100% 已扫描（共 ${totalChars} 字 / ${lines.length} 行）| 匹配 "${query}": ${totalMatches} 处${totalMatches > picked.length ? `（展示前 ${picked.length} 处）` : '（已全部列出）'}]`;
+  const outParts: string[] = [headerLine];
+  let usedChars = headerLine.length;
+  let shownMatches = 0;
+  const matchedSet = new Set(matchedIndices);
+  let truncatedOutput = false;
+
+  for (const [s, e] of spans) {
+    const blockLines: string[] = [`[行 ${s + 1}-${e + 1}]`];
+    let blockMatches = 0;
+    for (let i = s; i <= e; i += 1) {
+      const mark = matchedSet.has(i) ? '>' : ' ';
+      if (matchedSet.has(i)) blockMatches += 1;
+      blockLines.push(`${mark}${i + 1}: ${lines[i]}`);
+    }
+    const piece = blockLines.join('\n');
+    if (usedChars + piece.length + 2 > maxChars && outParts.length > 1) {
+      truncatedOutput = true;
+      break;
+    }
+    outParts.push(piece.length > maxChars - 120 ? `${piece.slice(0, maxChars - 120)}…` : piece);
+    usedChars += piece.length + 1;
+    shownMatches += blockMatches;
+  }
+  if (truncatedOutput) {
+    outParts.push(`（更多命中超出单次展示上限 ${maxChars} 字；可缩小 match 关键词或配合 offset 分页查看）`);
+  }
+
+  return {
+    query,
+    totalMatches,
+    shownMatches,
+    body: outParts.join('\n'),
+  };
 }
 
 /**
@@ -561,6 +698,9 @@ export function readBlockFull(
     part?: 'all' | 'user' | 'assistant';
     offset?: number;
     limit?: number;
+    match?: string;
+    contextLines?: number;
+    maxMatches?: number;
     includeNeighbors?: boolean;
     excludeSessionId?: string | null;
     allowedSessionIds?: ReadonlySet<string> | null;
@@ -617,11 +757,7 @@ export function readBlockFull(
     : 8_000;
 
   const totalChars = fullText.length;
-  const shownStart = Math.min(offset, totalChars);
-  const slice = fullText.slice(shownStart, shownStart + limit);
-  const shownEnd = shownStart + slice.length;
-  const hasMore = shownEnd < totalChars;
-  const nextOffset = hasMore ? shownEnd : null;
+  const matchQueryRaw = typeof opts?.match === 'string' ? opts.match.trim() : '';
 
   const activeBlocks = getSessionActiveBlocks(blk.sessionId);
   const pos = activeBlocks.findIndex((b) => b.id === blk.id);
@@ -651,10 +787,6 @@ export function readBlockFull(
 
   const sourceDate = formatDateYmd(blk.updatedAt || blk.createdAt || sess.updatedAt) || '';
   const turnTag = blk.turnIndex >= 0 ? `#${blk.turnIndex + 1}` : '?';
-  const progressTag = hasMore
-    ? `展示 ${shownStart}-${shownEnd}/${totalChars} 字 | 剩余 ${totalChars - shownEnd} 字可传 offset=${nextOffset} 续读`
-    : `展示 ${shownStart}-${shownEnd}/${totalChars} 字 | 已完整展示`;
-  const header = `[历史问答 Block 原文 · ${sourceDate || '未知日期'} | sessionId=${blk.sessionId} | 《${sess.title || '新对话'}》 | turn=${turnTag} | blockId=${blk.id} | ${progressTag}]\n`;
 
   const footers: string[] = [];
   if (details.length) {
@@ -666,6 +798,52 @@ export function readBlockFull(
     if (nextBlockId) navParts.push(`nextBlockId=${nextBlockId}${nextPreview ? ` (${nextPreview})` : ''}`);
     footers.push(`[相邻轮次: ${navParts.join(' | ')}]`);
   }
+
+  if (matchQueryRaw) {
+    const matched = matchFullTextLines(fullText, matchQueryRaw, {
+      contextLines: opts?.contextLines,
+      maxMatches: opts?.maxMatches,
+      maxChars: limit,
+    });
+    const header = `[历史问答 Block 全文核验 · ${sourceDate || '未知日期'} | sessionId=${blk.sessionId} | 《${sess.title || '新对话'}》 | turn=${turnTag} | blockId=${blk.id} | 已扫描 100%（共 ${totalChars} 字）]\n`;
+    const text = `${header}${matched.body}${footers.length ? `\n${footers.join('\n')}` : ''}`;
+    return {
+      blockId: blk.id,
+      sessionId: blk.sessionId,
+      sessionTitle: sess.title || '新对话',
+      turnIndex: blk.turnIndex,
+      sourceDate,
+      part,
+      userChars: uText.length,
+      assistantChars: aText.length,
+      totalChars,
+      shownStart: 0,
+      shownEnd: totalChars,
+      hasMore: false,
+      nextOffset: null,
+      prevBlockId,
+      nextBlockId,
+      ...(prevPreview !== undefined ? { prevPreview } : {}),
+      ...(nextPreview !== undefined ? { nextPreview } : {}),
+      details,
+      text,
+      verifiedFull: true,
+      matchQuery: matched.query,
+      totalMatches: matched.totalMatches,
+    };
+  }
+
+  const shownStart = Math.min(offset, totalChars);
+  const slice = fullText.slice(shownStart, shownStart + limit);
+  const shownEnd = shownStart + slice.length;
+  const hasMore = shownEnd < totalChars;
+  const nextOffset = hasMore ? shownEnd : null;
+
+  const progressTag = hasMore
+    ? `展示 ${shownStart}-${shownEnd}/${totalChars} 字 | 剩余 ${totalChars - shownEnd} 字可传 offset=${nextOffset} 续读`
+    : `展示 ${shownStart}-${shownEnd}/${totalChars} 字 | 已完整展示`;
+  const header = `[历史问答 Block 原文 · ${sourceDate || '未知日期'} | sessionId=${blk.sessionId} | 《${sess.title || '新对话'}》 | turn=${turnTag} | blockId=${blk.id} | ${progressTag}]\n`;
+
   const text = `${header}${slice}${footers.length ? `\n${footers.join('\n')}` : ''}`;
 
   return {
@@ -692,14 +870,33 @@ export function readBlockFull(
 }
 
 /** 列出某条会话活跃路径上的全部 Block 轻量目录（不含完整正文，便于按需挑 blockId 精读） */
-export function listSessionBlockIndex(sessionId: string): SessionBlockIndexEntry[] {
+export function listSessionBlockIndex(
+  sessionId: string,
+  opts?: {
+    excludeSessionId?: string | null;
+    allowedSessionIds?: ReadonlySet<string> | null;
+    allowCurrentSessionNodeIds?: ReadonlySet<string> | null;
+  },
+): SessionBlockIndexEntry[] {
   const sid = String(sessionId || '').trim();
   if (!sid || !SAFE_ID_RE.test(sid)) return [];
+  if (opts?.allowedSessionIds && opts.allowedSessionIds.size && !opts.allowedSessionIds.has(sid)) {
+    return [];
+  }
+  const restrictCur = Boolean(opts?.excludeSessionId && sid === opts.excludeSessionId);
+  const allowedCurNodes = restrictCur ? (opts?.allowCurrentSessionNodeIds || null) : null;
+  if (restrictCur && (!allowedCurNodes || !allowedCurNodes.size)) return [];
+
   const sess = getSession(sid);
   if (!sess) return [];
   const nodeById = new Map<string, ChatNode>();
   for (const n of sess.nodes || []) nodeById.set(n.id, n);
-  const activeBlocks = getSessionActiveBlocks(sid);
+  let activeBlocks = getSessionActiveBlocks(sid);
+  if (restrictCur && allowedCurNodes) {
+    activeBlocks = activeBlocks.filter(
+      (b) => (b.userNodeId && allowedCurNodes.has(b.userNodeId)) || (b.assistantNodeId && allowedCurNodes.has(b.assistantNodeId)),
+    );
+  }
   return activeBlocks.map((b) => {
     const uRaw = b.userNodeId ? String(nodeById.get(b.userNodeId)?.content || '').trim() : '';
     const aRaw = b.assistantNodeId ? String(nodeById.get(b.assistantNodeId)?.content || '').trim() : '';
@@ -719,7 +916,7 @@ export function listSessionBlockIndex(sessionId: string): SessionBlockIndexEntry
   });
 }
 
-/** 懒加载并按 focus 或精确 offset/limit 分页读取某条 Tier 3 外部细节（强制带历史快照非实时标签） */
+/** 懒加载并按 focus、精确 offset/limit 分页或 match 全文核验读取某条 Tier 3 外部细节（强制带历史快照非实时标签） */
 export function readBlockDetail(
   detailId: string,
   opts?: {
@@ -727,6 +924,9 @@ export function readBlockDetail(
     maxChars?: number;
     offset?: number;
     limit?: number;
+    match?: string;
+    contextLines?: number;
+    maxMatches?: number;
     excludeSessionId?: string | null;
     allowedSessionIds?: ReadonlySet<string> | null;
     allowCurrentSessionNodeIds?: ReadonlySet<string> | null;
@@ -762,6 +962,29 @@ export function readBlockDetail(
   const baseHeader = `[历史外部细节快照 · ${dateYmd} · 非实时 | detailId=${meta.id} | ${meta.toolName} | ${meta.title}`;
   const formatted = formatDetailPayloadForModel(meta, rawJson).trim();
   const totalChars = formatted.length;
+  const matchQueryRaw = typeof opts?.match === 'string' ? opts.match.trim() : '';
+
+  if (matchQueryRaw) {
+    const matched = matchFullTextLines(formatted, matchQueryRaw, {
+      contextLines: opts?.contextLines,
+      maxMatches: opts?.maxMatches,
+      maxChars: limit,
+    });
+    const header = `${baseHeader} | 全文核验 100%（共 ${totalChars} 字）]\n`;
+    return {
+      meta,
+      text: header + matched.body,
+      totalChars,
+      shownStart: 0,
+      shownEnd: totalChars,
+      hasMore: false,
+      nextOffset: null,
+      verifiedFull: true,
+      matchQuery: matched.query,
+      totalMatches: matched.totalMatches,
+    };
+  }
+
   const hasExplicitOffset = opts?.offset !== undefined && Number.isFinite(Number(opts.offset));
 
   let body = '';
@@ -779,7 +1002,7 @@ export function readBlockDetail(
     hasMore = shownEnd < totalChars;
     nextOffset = hasMore ? shownEnd : null;
   } else {
-    const bodyBudget = Math.max(200, limit - baseHeader.length - 48);
+    const bodyBudget = Math.max(200, limit - baseHeader.length - 64);
     const sliced = sliceAroundFocusWithRange(formatted, opts?.focus, bodyBudget);
     body = sliced.body;
     shownStart = sliced.shownStart;
@@ -790,7 +1013,7 @@ export function readBlockDetail(
 
   const rangeTag = hasMore
     ? ` | 展示 ${shownStart}-${shownEnd}/${totalChars} 字（可用 offset=${nextOffset} 续读）`
-    : '';
+    : ` | 展示 ${shownStart}-${shownEnd}/${totalChars} 字（已完整展示，无截断）`;
   const header = `${baseHeader}${rangeTag}]\n`;
 
   return {

@@ -1,0 +1,259 @@
+{
+  "count": 36,
+  "items": [
+    {
+      "id": "057a2d4d",
+      "domain": "enterprise",
+      "question_type": "static-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "8b2a9dd3",
+      "domain": "enterprise",
+      "question_type": "static-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "ff311d07",
+      "domain": "enterprise",
+      "question_type": "static-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "01307e07",
+      "domain": "enterprise",
+      "question_type": "dynamic-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "82cdfcc3",
+      "domain": "enterprise",
+      "question_type": "dynamic-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "f35bac4a",
+      "domain": "enterprise",
+      "question_type": "dynamic-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "025db8ef",
+      "domain": "enterprise",
+      "question_type": "procedure",
+      "eval_function": "norm_phrase_set_match_ordered"
+    },
+    {
+      "id": "767e4106",
+      "domain": "enterprise",
+      "question_type": "procedure",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "f9c65fe6",
+      "domain": "enterprise",
+      "question_type": "procedure",
+      "eval_function": "mc_choice_match"
+    },
+    {
+      "id": "123b74fb",
+      "domain": "enterprise",
+      "question_type": "static-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "823d133a",
+      "domain": "enterprise",
+      "question_type": "static-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "ebad58ed",
+      "domain": "enterprise",
+      "question_type": "static-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "109b334c",
+      "domain": "enterprise",
+      "question_type": "dynamic-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "57cd3560",
+      "domain": "enterprise",
+      "question_type": "dynamic-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "ee5252a3",
+      "domain": "enterprise",
+      "question_type": "dynamic-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "059974dd",
+      "domain": "enterprise",
+      "question_type": "procedure-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "9b34f55b",
+      "domain": "enterprise",
+      "question_type": "procedure-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "f02bec54",
+      "domain": "enterprise",
+      "question_type": "procedure-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "05cce9b3",
+      "domain": "web",
+      "question_type": "static-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "6cb662d7",
+      "domain": "web",
+      "question_type": "static-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "ff8f3a22",
+      "domain": "web",
+      "question_type": "static-environment",
+      "eval_function": "mc_choice_match"
+    },
+    {
+      "id": "00aa905a",
+      "domain": "web",
+      "question_type": "dynamic-environment",
+      "eval_function": "mc_choice_match"
+    },
+    {
+      "id": "90dc7e66",
+      "domain": "web",
+      "question_type": "dynamic-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "ffa4e57e",
+      "domain": "web",
+      "question_type": "dynamic-environment",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "07ab3723",
+      "domain": "web",
+      "question_type": "procedure",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "60c7ca22",
+      "domain": "web",
+      "question_type": "procedure",
+      "eval_function": "norm_phrase_set_match"
+    },
+    {
+      "id": "fec652a9",
+      "domain": "web",
+      "question_type": "procedure",
+      "eval_function": "norm_phrase_set_match_ordered"
+    },
+    {
+      "id": "01f6e679",
+      "domain": "web",
+      "question_type": "static-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "86f00073",
+      "domain": "web",
+      "question_type": "static-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "fc0dbc35",
+      "domain": "web",
+      "question_type": "static-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "0401f0c8",
+      "domain": "web",
+      "question_type": "dynamic-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "6feb33d4",
+      "domain": "web",
+      "question_type": "dynamic-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "fd006924",
+      "domain": "web",
+      "question_type": "dynamic-environment-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "0382ed92",
+      "domain": "web",
+      "question_type": "procedure-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "a2a71197",
+      "domain": "web",
+      "question_type": "procedure-abs",
+      "eval_function": "llm_abstention_checker"
+    },
+    {
+      "id": "fc7d35d5",
+      "domain": "web",
+      "question_type": "procedure-abs",
+      "eval_function": "llm_abstention_checker"
+    }
+  ],
+  "ids": [
+    "057a2d4d",
+    "8b2a9dd3",
+    "ff311d07",
+    "01307e07",
+    "82cdfcc3",
+    "f35bac4a",
+    "025db8ef",
+    "767e4106",
+    "f9c65fe6",
+    "123b74fb",
+    "823d133a",
+    "ebad58ed",
+    "109b334c",
+    "57cd3560",
+    "ee5252a3",
+    "059974dd",
+    "9b34f55b",
+    "f02bec54",
+    "05cce9b3",
+    "6cb662d7",
+    "ff8f3a22",
+    "00aa905a",
+    "90dc7e66",
+    "ffa4e57e",
+    "07ab3723",
+    "60c7ca22",
+    "fec652a9",
+    "01f6e679",
+    "86f00073",
+    "fc0dbc35",
+    "0401f0c8",
+    "6feb33d4",
+    "fd006924",
+    "0382ed92",
+    "a2a71197",
+    "fc7d35d5"
+  ]
+}

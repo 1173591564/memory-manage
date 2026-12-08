@@ -235,6 +235,7 @@ function stitchAdjacentChunksWithMeta(
   hit: SearchChunkHit,
   maxTotalChars: number,
   allowedNodeIds?: ReadonlySet<string> | null,
+  exposeEscapeHatch = true,
 ): StitchedChunkResult {
   const base = String(hit.content || '').trim();
 
@@ -340,7 +341,9 @@ function stitchAdjacentChunksWithMeta(
       if (hitBlock.hasDetails && hitBlock.detailSummary) {
         const metas = listBlockDetails(hitBlock.id);
         const idsHint = metas.length
-          ? ` | 可调 memory_read_detail 读取: ${metas.slice(0, 4).map((m) => `${m.id}(${m.toolName})`).join(', ')}`
+          ? exposeEscapeHatch
+            ? ` | 可调 memory_read_detail 读取: ${metas.slice(0, 4).map((m) => `${m.id}(${m.toolName})`).join(', ')}`
+            : ` | detailIds: ${metas.slice(0, 4).map((m) => `${m.id}(${m.toolName})`).join(', ')}`
           : '';
         detailHint = `\n[关联外部细节: ${hitBlock.detailSummary}${idsHint}]`;
       }
@@ -558,6 +561,7 @@ export async function recallCrossSessionMemory(opts: {
   limit?: number;
   maxChars?: number;
   useRerank?: boolean;
+  exposeEscapeHatch?: boolean;
   dateFrom?: string | null;
   dateTo?: string | null;
   nowMs?: number;
@@ -687,14 +691,16 @@ export async function recallCrossSessionMemory(opts: {
   for (let i = 0; i < picked.length; i += 1) {
     const { item, hit, extraHit } = picked[i];
     const kindLabel = item.kind === 'memory' ? '工作记忆' : '历史消息';
+    const exposeEscapeHatch = opts.exposeEscapeHatch !== false;
     const dateTag = item.sourceDate ? `[${item.sourceDate}] ` : '';
     const secTag = item.section && item.section !== '工作记忆' ? ` · ${item.section}` : '';
-    const header = `\n[历史${i + 1} · ${dateTag}《${item.sessionTitle}》${secTag} · ${kindLabel}]\n`;
-    const room = budget - header.length;
-    if (room < 60) break;
+    const linkTag = `link: sessionId=${item.sessionId}${item.blockId ? ` blockId=${item.blockId}` : ''}`;
+    const estHeadLen = 96 + (item.sessionTitle?.length || 0) + secTag.length + linkTag.length;
+    const estRoom = budget - estHeadLen;
+    if (estRoom < 60) break;
 
     const reserveForRest = (picked.length - 1 - i) * perRestFloor;
-    const itemCap = Math.min(room, i === 0 ? 4500 : 3200, Math.max(perRestFloor, room - reserveForRest));
+    const itemCap = Math.min(estRoom, i === 0 ? 4500 : 3200, Math.max(perRestFloor, estRoom - reserveForRest));
 
     const nodeScope = opts.excludeSessionId && hit.sessionId === opts.excludeSessionId ? allowCurNodes : null;
     let body = '';
@@ -714,27 +720,33 @@ export async function recallCrossSessionMemory(opts: {
         return ia - ib;
       });
       const halfBudget = Math.min(Math.floor((itemCap - 8) / 2), 2200);
-      const r1 = stitchAdjacentChunksWithMeta(pair[0], halfBudget, nodeScope);
+      const r1 = stitchAdjacentChunksWithMeta(pair[0], halfBudget, nodeScope, exposeEscapeHatch);
       const p1 = r1.text.trim();
       if (r1.truncated) pushTruncatedRef(r1.blockId, r1.totalChars);
-      const r2 = stitchAdjacentChunksWithMeta(pair[1], Math.min(itemCap - p1.length - 6, 2200), nodeScope);
+      const r2 = stitchAdjacentChunksWithMeta(pair[1], Math.min(itemCap - p1.length - 6, 2200), nodeScope, exposeEscapeHatch);
       const p2 = r2.text.trim();
       if (r2.truncated) pushTruncatedRef(r2.blockId, r2.totalChars);
       body = [p1, p2].filter(Boolean).join('\n---\n');
     } else {
-      const r = stitchAdjacentChunksWithMeta(hit, itemCap, nodeScope);
+      const r = stitchAdjacentChunksWithMeta(hit, itemCap, nodeScope, exposeEscapeHatch);
       body = String(r.text || item.snippet || '').trim();
-      if (r.truncated || body.length > room) {
+      if (r.truncated || body.length > estRoom) {
         pushTruncatedRef(r.blockId || item.blockId || null, Math.max(r.totalChars, body.length));
       }
     }
+
+    const header = `\n[历史${i + 1} · ${dateTag}《${item.sessionTitle}》${secTag} · ${kindLabel} | ${linkTag} | ${truncatedRefs.length ? '局部截断' : '完整呈现'}]\n`;
+    const room = budget - header.length;
+    if (room < 60) break;
 
     if (body.length > room && !truncatedRefs.length && (item.blockId || hit.blockId)) {
       pushTruncatedRef(item.blockId || hit.blockId || null, body.length);
     }
 
     const truncNote = truncatedRefs.length
-      ? `\n[截断提示: ${truncatedRefs.map((r) => `blockId=${r.blockId}（原文共 ${r.totalChars} 字）`).join('，')}，上方已截断；如需完整原文做精细规划，可调用 memory_read_block(blockId="${truncatedRefs[0].blockId}", offset=0) 分页读全]`
+      ? exposeEscapeHatch
+        ? `\n[截断提示: ${truncatedRefs.map((r) => `blockId=${r.blockId}（原文共 ${r.totalChars} 字）`).join('，')}，上方已截断；如需完整原文做精细规划或核验，可调用 memory_read_block(blockId="${truncatedRefs[0].blockId}", offset=0) 分页读全（或传 match="关键词" 全文核验）]`
+        : `\n[截断提示: ${truncatedRefs.map((r) => `blockId=${r.blockId}（原文共 ${r.totalChars} 字）`).join('，')}，以上为局部截取，未展示完整内容，切勿凭局部断言某项不存在]`
       : '';
     const bodyRoom = truncNote && room > truncNote.length + 80 ? room - truncNote.length : room;
     const clippedBody = body.length > bodyRoom ? `${body.slice(0, Math.max(40, bodyRoom - 1))}…` : body;
