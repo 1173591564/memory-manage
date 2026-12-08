@@ -12,7 +12,7 @@
 import { getDb } from './host.js';
 import { hybridSearchChunks, type SearchChunkHit } from './search.js';
 import { getSession, pathOf } from './host.js';
-import { getBlock, getSessionActiveBlocks, resolveNodeBlockId } from './block-store.js';
+import { getBlock, getSessionActiveBlocks, listBlockDetails, resolveNodeBlockId } from './block-store.js';
 import { formatDateYmd } from './tokenizer.js';
 import type { StoredSearchChunk } from './search-index.js';
 import type { RecallItem } from './types.js';
@@ -223,28 +223,41 @@ function sliceCenteredAround(fullText: string, hitContent: string, budget: numbe
   return `${prefix}${fullText.slice(start, end).trim()}${suffix}`;
 }
 
+interface StitchedChunkResult {
+  text: string;
+  truncated: boolean;
+  blockId: string | null;
+  totalChars: number;
+}
+
 /** 高保真原文还原：优先从会话树直取完整命中节点 + 配对问答对 + 同场其余用户原话，命中 memory 摘要块时同样补齐原始对话 */
-function stitchAdjacentChunks(
+function stitchAdjacentChunksWithMeta(
   hit: SearchChunkHit,
   maxTotalChars: number,
   allowedNodeIds?: ReadonlySet<string> | null,
-): string {
+): StitchedChunkResult {
   const base = String(hit.content || '').trim();
 
   // 0. 命中工作记忆摘要块（kind='memory'）时，严禁让压缩摘要堵死原话：按剩余预算顺带展开该会话原始用户轮与尾轮
   if (hit.kind === 'memory') {
     const sess = getSession(hit.sessionId);
-    if (!sess || maxTotalChars <= 200) return base.slice(0, maxTotalChars);
+    if (!sess || maxTotalChars <= 200) {
+      return { text: base.slice(0, maxTotalChars), truncated: base.length > maxTotalChars, blockId: hit.blockId || null, totalChars: base.length };
+    }
     let nodes = pathOf(sess);
     if (allowedNodeIds) nodes = nodes.filter((n) => allowedNodeIds.has(n.id));
     const userNodes = nodes.filter((n) => n.role === 'user' && String(n.content || '').trim());
     const lastNode = nodes.length ? nodes[nodes.length - 1] : null;
-    if (!userNodes.length && !lastNode) return base.slice(0, maxTotalChars);
+    if (!userNodes.length && !lastNode) {
+      return { text: base.slice(0, maxTotalChars), truncated: base.length > maxTotalChars, blockId: hit.blockId || null, totalChars: base.length };
+    }
 
     const memCap = Math.min(base.length, Math.max(240, Math.floor(maxTotalChars * 0.45)));
     const memText = base.length > memCap ? `${base.slice(0, memCap - 1)}…` : base;
     let rem = maxTotalChars - memText.length - 16;
-    if (rem < 100) return memText;
+    if (rem < 100) {
+      return { text: memText, truncated: base.length > memCap, blockId: hit.blockId || null, totalChars: base.length };
+    }
 
     const rawLines: string[] = [];
     const seenIds = new Set<string>();
@@ -274,7 +287,8 @@ function stitchAdjacentChunks(
         rawLines.push(`[助手回复] ${clipped}`);
       }
     }
-    return rawLines.length ? `${memText}\n[原始对话补充]\n${rawLines.join('\n')}` : memText;
+    const out = rawLines.length ? `${memText}\n[原始对话补充]\n${rawLines.join('\n')}` : memText;
+    return { text: out, truncated: false, blockId: hit.blockId || null, totalChars: out.length };
   }
 
   // 0b. 命中工作台终态（kind='surface'）时标注非实时快照并附上所属 Block 的用户原始提问
@@ -287,11 +301,17 @@ function stitchAdjacentChunks(
       const uNode = pathOf(sess).find((n) => n.id === blk.userNodeId);
       if (uNode?.content) parts.unshift(`[用户提问] ${String(uNode.content).trim().slice(0, 420)}`);
     }
-    return parts.join('\n').slice(0, maxTotalChars);
+    const joined = parts.join('\n');
+    return {
+      text: joined.slice(0, maxTotalChars),
+      truncated: joined.length > maxTotalChars,
+      blockId: blk?.id || hit.blockId || null,
+      totalChars: joined.length,
+    };
   }
 
   if (hit.kind !== 'message' || !hit.nodeId || maxTotalChars <= base.length + 40) {
-    return base;
+    return { text: base, truncated: false, blockId: hit.blockId || null, totalChars: base.length };
   }
 
   // 1. 确定性 Block(Q↔A) 还原：通过 blockId 直接定位完整问答对，并按 turnIndex 补齐同会话其余 Block 用户轮与紧邻下一轮追答
@@ -313,35 +333,53 @@ function stitchAdjacentChunks(
       const aNode = hitBlock.assistantNodeId ? nodeById.get(hitBlock.assistantNodeId) : undefined;
       const uText = uNode ? String(uNode.content || '').trim() : '';
       const aText = aNode ? String(aNode.content || '').trim() : '';
+      const rawBlockTotal = uText.length + aText.length;
       const hasOtherBlocks = activeBlocks.length > 1;
       const isDetailMeta = hit.sliceType === 'detail_meta';
-      const detailHint = hitBlock.hasDetails && hitBlock.detailSummary
-        ? `\n[关联外部细节: ${hitBlock.detailSummary}]`
-        : '';
+      let detailHint = '';
+      if (hitBlock.hasDetails && hitBlock.detailSummary) {
+        const metas = listBlockDetails(hitBlock.id);
+        const idsHint = metas.length
+          ? ` | 可调 memory_read_detail 读取: ${metas.slice(0, 4).map((m) => `${m.id}(${m.toolName})`).join(', ')}`
+          : '';
+        detailHint = `\n[关联外部细节: ${hitBlock.detailSummary}${idsHint}]`;
+      }
       const detailSnapHead = isDetailMeta
         ? `[历史外部细节回执 · ${hit.sourceDate || formatDateYmd(hit.sourceCreatedAt || hit.updatedAt) || '未知日期'} · 非实时] ${base}\n`
         : '';
       const availBudget = Math.max(200, maxTotalChars - detailHint.length - detailSnapHead.length);
+      let hitBlockTruncated = false;
 
       if (!hasOtherBlocks) {
         const role = hit.role || (hit.nodeId === hitBlock.assistantNodeId ? 'assistant' : 'user');
         let body = '';
         if (role === 'assistant' && aText) {
           const reserveAsk = uText ? Math.min(uText.length + 18, 900, Math.floor(availBudget * 0.25)) : 0;
-          const primary = sliceCenteredAround(aText, base, Math.max(800, availBudget - reserveAsk));
+          const aBudget = Math.max(800, availBudget - reserveAsk);
+          if (aText.length > aBudget) hitBlockTruncated = true;
+          const primary = sliceCenteredAround(aText, base, aBudget);
           const askRoom = Math.min(900, availBudget - primary.length - 18);
+          if (uText && (askRoom < 40 || uText.length > askRoom)) hitBlockTruncated = true;
           body = uText && askRoom >= 40
             ? `[用户提问] ${uText.length > askRoom ? `${uText.slice(0, askRoom - 1)}…` : uText}\n[助手回复] ${primary}`
             : `[助手回复] ${primary}`;
         } else {
           const reserveReply = aText ? Math.min(aText.length + 14, 3500, Math.floor(availBudget * 0.65)) : 0;
-          const primary = uText ? sliceCenteredAround(uText, base, Math.max(800, availBudget - reserveReply)) : base;
+          const uBudget = Math.max(800, availBudget - reserveReply);
+          if (uText.length > uBudget) hitBlockTruncated = true;
+          const primary = uText ? sliceCenteredAround(uText, base, uBudget) : base;
           const replyRoom = Math.min(3500, availBudget - primary.length - 12);
+          if (aText && (replyRoom < 80 || aText.length > replyRoom)) hitBlockTruncated = true;
           body = aText && replyRoom >= 80
             ? `${primary}\n[助手回复] ${aText.length > replyRoom ? `${aText.slice(0, replyRoom - 1)}…` : aText}`
             : primary;
         }
-        return `${detailSnapHead}${body}${detailHint}`;
+        return {
+          text: `${detailSnapHead}${body}${detailHint}`,
+          truncated: hitBlockTruncated,
+          blockId: hitBlock.id,
+          totalChars: rawBlockTotal,
+        };
       }
 
       const selected = new Map<number, string>();
@@ -358,13 +396,23 @@ function stitchAdjacentChunks(
       const role = hit.role || (hit.nodeId === hitBlock.assistantNodeId ? 'assistant' : 'user');
       const hitLines: string[] = [];
       if (role === 'assistant' && aText) {
-        if (uText) hitLines.push(`[用户提问] ${clipStr(uText, Math.min(900, Math.floor(availBudget * 0.22)))}`);
+        const uCap = Math.min(900, Math.floor(availBudget * 0.22));
+        if (uText) {
+          if (uText.length > uCap) hitBlockTruncated = true;
+          hitLines.push(`[用户提问] ${clipStr(uText, uCap)}`);
+        }
         const aCap = Math.min(2400, Math.max(900, availBudget - (hitLines[0]?.length || 0) - 20));
+        if (aText.length > aCap) hitBlockTruncated = true;
         hitLines.push(`[助手回复] ${sliceCenteredAround(aText, base, aCap)}`);
       } else {
-        if (uText) hitLines.push(`[用户提问] ${sliceCenteredAround(uText, base, Math.max(900, Math.floor(availBudget * 0.45)))}`);
+        const uCap = Math.max(900, Math.floor(availBudget * 0.45));
+        if (uText) {
+          if (uText.length > uCap) hitBlockTruncated = true;
+          hitLines.push(`[用户提问] ${sliceCenteredAround(uText, base, uCap)}`);
+        }
         if (aText) {
           const aCap = Math.min(2000, Math.floor(availBudget * 0.45), availBudget - (hitLines[0]?.length || 0) - 20);
+          if (aCap < 60 || aText.length > aCap) hitBlockTruncated = true;
           if (aCap >= 60) hitLines.push(`[助手回复] ${clipStr(aText, aCap)}`);
         }
       }
@@ -416,7 +464,12 @@ function stitchAdjacentChunks(
       }
 
       const ordered = [...selected.entries()].sort((a, b) => a[0] - b[0]);
-      return `${detailSnapHead}${ordered.map((e) => e[1]).join('\n')}${detailHint}`;
+      return {
+        text: `${detailSnapHead}${ordered.map((e) => e[1]).join('\n')}${detailHint}`,
+        truncated: hitBlockTruncated,
+        blockId: hitBlock.id,
+        totalChars: rawBlockTotal,
+      };
     }
   }
 
@@ -475,7 +528,7 @@ function stitchAdjacentChunks(
     }
   }
 
-  return stitched;
+  return { text: stitched, truncated: false, blockId: hit.blockId || null, totalChars: stitched.length };
 }
 
 function buildRecallDiagnostics(res: Awaited<ReturnType<typeof hybridSearchChunks>>): RecallDiagnostics {
@@ -645,6 +698,12 @@ export async function recallCrossSessionMemory(opts: {
 
     const nodeScope = opts.excludeSessionId && hit.sessionId === opts.excludeSessionId ? allowCurNodes : null;
     let body = '';
+    const truncatedRefs: Array<{ blockId: string; totalChars: number }> = [];
+    const pushTruncatedRef = (blockId: string | null, totalChars: number) => {
+      if (!blockId || truncatedRefs.some((r) => r.blockId === blockId)) return;
+      truncatedRefs.push({ blockId, totalChars });
+    };
+
     if (extraHit) {
       const s = getSession(hit.sessionId);
       const orderMap = new Map<string, number>();
@@ -655,16 +714,33 @@ export async function recallCrossSessionMemory(opts: {
         return ia - ib;
       });
       const halfBudget = Math.min(Math.floor((itemCap - 8) / 2), 2200);
-      const p1 = stitchAdjacentChunks(pair[0], halfBudget, nodeScope).trim();
-      const p2 = stitchAdjacentChunks(pair[1], Math.min(itemCap - p1.length - 6, 2200), nodeScope).trim();
+      const r1 = stitchAdjacentChunksWithMeta(pair[0], halfBudget, nodeScope);
+      const p1 = r1.text.trim();
+      if (r1.truncated) pushTruncatedRef(r1.blockId, r1.totalChars);
+      const r2 = stitchAdjacentChunksWithMeta(pair[1], Math.min(itemCap - p1.length - 6, 2200), nodeScope);
+      const p2 = r2.text.trim();
+      if (r2.truncated) pushTruncatedRef(r2.blockId, r2.totalChars);
       body = [p1, p2].filter(Boolean).join('\n---\n');
     } else {
-      body = String(stitchAdjacentChunks(hit, itemCap, nodeScope) || item.snippet || '').trim();
+      const r = stitchAdjacentChunksWithMeta(hit, itemCap, nodeScope);
+      body = String(r.text || item.snippet || '').trim();
+      if (r.truncated || body.length > room) {
+        pushTruncatedRef(r.blockId || item.blockId || null, Math.max(r.totalChars, body.length));
+      }
     }
 
-    const clipped = body.length > room ? `${body.slice(0, room - 1)}…` : body;
-    lines.push(`${header}${clipped}`);
-    budget -= header.length + clipped.length;
+    if (body.length > room && !truncatedRefs.length && (item.blockId || hit.blockId)) {
+      pushTruncatedRef(item.blockId || hit.blockId || null, body.length);
+    }
+
+    const truncNote = truncatedRefs.length
+      ? `\n[截断提示: ${truncatedRefs.map((r) => `blockId=${r.blockId}（原文共 ${r.totalChars} 字）`).join('，')}，上方已截断；如需完整原文做精细规划，可调用 memory_read_block(blockId="${truncatedRefs[0].blockId}", offset=0) 分页读全]`
+      : '';
+    const bodyRoom = truncNote && room > truncNote.length + 80 ? room - truncNote.length : room;
+    const clippedBody = body.length > bodyRoom ? `${body.slice(0, Math.max(40, bodyRoom - 1))}…` : body;
+    const finalEntry = truncNote && room > truncNote.length + 80 ? `${clippedBody}${truncNote}` : clippedBody;
+    lines.push(`${header}${finalEntry}`);
+    budget -= header.length + finalEntry.length;
     accepted.push(item);
   }
 

@@ -110,6 +110,58 @@ export interface BlockDetailMeta {
   createdAt: number;
 }
 
+export interface ReadBlockFullResult {
+  blockId: string;
+  sessionId: string;
+  sessionTitle: string;
+  turnIndex: number;
+  sourceDate: string;
+  part: 'all' | 'user' | 'assistant';
+  userChars: number;
+  assistantChars: number;
+  totalChars: number;
+  shownStart: number;
+  shownEnd: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+  prevBlockId: string | null;
+  nextBlockId: string | null;
+  prevPreview?: string;
+  nextPreview?: string;
+  details: Array<{
+    id: string;
+    kind: BlockDetailKind;
+    toolName: string;
+    title: string;
+    bytes: number;
+    sourceDate: string;
+  }>;
+  text: string;
+}
+
+export interface ReadBlockDetailResult {
+  meta: BlockDetailMeta;
+  text: string;
+  totalChars: number;
+  shownStart: number;
+  shownEnd: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
+export interface SessionBlockIndexEntry {
+  blockId: string;
+  turnIndex: number;
+  sourceDate: string;
+  userChars: number;
+  assistantChars: number;
+  userPreview: string;
+  assistantPreview: string;
+  hasDetails: boolean;
+  detailSummary: string;
+  detailIds: string[];
+}
+
 export type UserProfileCategory = 'preference' | 'equipment' | 'habit' | 'constraint' | 'identity' | 'project';
 
 export interface UserProfileFact {

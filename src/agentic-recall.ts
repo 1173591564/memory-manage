@@ -161,6 +161,7 @@ interface CollectedSessionEvidence {
   focusTerms: Set<string>;
   readByAgent: boolean;
   readContent?: string;
+  readTruncatedBlocks?: Map<string, number>;
   fallbackText?: string;
 }
 
@@ -169,6 +170,9 @@ interface CollectedDetailEvidence {
   sessionId: string;
   blockId: string;
   text: string;
+  totalChars: number;
+  hasMore: boolean;
+  nextOffset: number | null;
 }
 
 function buildRecallItemFromHit(h: SearchChunkHit): RecallItem {
@@ -234,26 +238,42 @@ function sliceCenteredAroundTokens(text: string, tokens: string[], budget: numbe
  *   - 若子代理已显式调用 read_session，直接使用其 P1 优先精读结果；
  *   - 否则合并该会话全部命中的 hitNodeIds + 配对轮 + 同场其余全部 user 轮 + 紧邻追答与末 2 轮，按原对话时序输出。
  */
-function renderSessionEvidence(
+function renderSessionEvidenceWithMeta(
   sessionId: string,
   entry: CollectedSessionEvidence,
   budget: number,
   allowedNodeIds?: ReadonlySet<string> | null,
-): string {
+): { text: string; truncatedBlocks: Map<string, number> } {
+  const truncatedBlocks = new Map<string, number>();
+  if (entry.readTruncatedBlocks) {
+    for (const [bid, chars] of entry.readTruncatedBlocks.entries()) {
+      truncatedBlocks.set(bid, chars);
+    }
+  }
   if (entry.readByAgent && entry.readContent) {
-    return entry.readContent.length > budget ? `${entry.readContent.slice(0, Math.max(80, budget - 1))}…` : entry.readContent;
+    const over = entry.readContent.length > budget;
+    if (over && truncatedBlocks.size === 0) {
+      const fallbackBid = [...entry.hitBlockIds][0] || entry.item.blockId || null;
+      if (fallbackBid) truncatedBlocks.set(fallbackBid, entry.readContent.length);
+    }
+    return {
+      text: over ? `${entry.readContent.slice(0, Math.max(80, budget - 1))}…` : entry.readContent,
+      truncatedBlocks,
+    };
   }
 
   const sess = getSession(sessionId);
   if (!sess) {
-    return String(entry.fallbackText || entry.item.snippet || '').trim().slice(0, budget);
+    const raw = String(entry.fallbackText || entry.item.snippet || '').trim();
+    return { text: raw.slice(0, budget), truncatedBlocks };
   }
   let nodes: ChatNode[] = pathOf(sess);
   if (allowedNodeIds) {
     nodes = nodes.filter((n) => allowedNodeIds.has(n.id));
   }
   if (!nodes.length) {
-    return String(entry.fallbackText || entry.item.snippet || '').trim().slice(0, budget);
+    const raw = String(entry.fallbackText || entry.item.snippet || '').trim();
+    return { text: raw.slice(0, budget), truncatedBlocks };
   }
 
   const focusList = [...entry.focusTerms];
@@ -265,8 +285,24 @@ function renderSessionEvidence(
     if (raw) nonEmptyIndices.push(i);
   }
   if (!nonEmptyIndices.length) {
-    return String(entry.fallbackText || entry.item.snippet || '').trim().slice(0, budget);
+    const raw = String(entry.fallbackText || entry.item.snippet || '').trim();
+    return { text: raw.slice(0, budget), truncatedBlocks };
   }
+
+  const markNodeTruncated = (nodeIdx: number) => {
+    const n = nodes[nodeIdx];
+    if (!n) return;
+    const bid = resolveNodeBlockId(sess.id, n.id);
+    if (!bid) return;
+    const blk = getBlock(bid);
+    let total = rawTexts[nodeIdx].length;
+    if (blk) {
+      const uLen = blk.userNodeId ? String(nodes.find((x) => x.id === blk.userNodeId)?.content || '').trim().length : 0;
+      const aLen = blk.assistantNodeId ? String(nodes.find((x) => x.id === blk.assistantNodeId)?.content || '').trim().length : 0;
+      total = Math.max(total, uLen + aLen);
+    }
+    truncatedBlocks.set(bid, Math.max(truncatedBlocks.get(bid) || 0, total));
+  };
 
   const selected = new Map<number, string>();
   let used = 0;
@@ -278,7 +314,11 @@ function renderSessionEvidence(
     const d = formatDateYmd(n.createdAt || sess.updatedAt);
     const prefix = `[#${idx + 1} ${n.role === 'user' ? '用户' : '助手'}${d ? ` ${d}` : ''}] `;
     const textCap = Math.min(cap, budget - used - prefix.length - 1);
-    if (textCap < 40) return 0;
+    if (textCap < 40) {
+      markNodeTruncated(idx);
+      return 0;
+    }
+    if (raw.length > textCap) markNodeTruncated(idx);
     const clipped = sliceCenteredAroundTokens(raw, focusList, textCap);
     const line = `${prefix}${clipped}`;
     selected.set(idx, line);
@@ -343,7 +383,7 @@ function renderSessionEvidence(
   }
 
   const ordered = [...selected.entries()].sort((a, b) => a[0] - b[0]);
-  return ordered.map((e) => e[1]).join('\n');
+  return { text: ordered.map((e) => e[1]).join('\n'), truncatedBlocks };
 }
 
 function extractJsonObject(text: string): Record<string, unknown> | null {
@@ -865,6 +905,19 @@ export async function runAgenticRecall(opts: {
 
               const MAX_READ_CHARS = 10_500;
               const selected = new Map<number, string>();
+              const readTruncated = new Map<string, number>();
+              const recordReadTruncated = (ni: number) => {
+                const bid = resolveNodeBlockId(sess.id, nodes[ni].id);
+                if (!bid) return;
+                const blk = getBlock(bid);
+                let total = rawTexts[ni].length;
+                if (blk) {
+                  const uLen = blk.userNodeId ? String(nodes.find((x) => x.id === blk.userNodeId)?.content || '').trim().length : 0;
+                  const aLen = blk.assistantNodeId ? String(nodes.find((x) => x.id === blk.assistantNodeId)?.content || '').trim().length : 0;
+                  total = Math.max(total, uLen + aLen);
+                }
+                readTruncated.set(bid, Math.max(readTruncated.get(bid) || 0, total));
+              };
               let chars = 0;
               const addTurn = (ni: number, turnCap: number) => {
                 if (selected.has(ni)) return;
@@ -874,7 +927,11 @@ export async function runAgenticRecall(opts: {
                 const d = formatDateYmd(n.createdAt || sess.updatedAt);
                 const clipped = sliceCenteredAroundTokens(raw, focusTokens, turnCap);
                 const piece = `[#${ni + 1} ${n.role === 'user' ? '用户' : '助手'}${d ? ` ${d}` : ''}] ${clipped}`;
-                if (chars + piece.length > MAX_READ_CHARS && selected.size > 0) return;
+                if (chars + piece.length > MAX_READ_CHARS && selected.size > 0) {
+                  recordReadTruncated(ni);
+                  return;
+                }
+                if (raw.length > turnCap) recordReadTruncated(ni);
                 selected.set(ni, piece);
                 chars += piece.length + 1;
               };
@@ -909,7 +966,10 @@ export async function runAgenticRecall(opts: {
                 const pushStore = (ni: number) => {
                   const piece = selected.get(ni);
                   if (!piece || keptForStore.has(ni)) return;
-                  if (sc + piece.length + 1 > MAX_STORED && keptForStore.size > 0) return;
+                  if (sc + piece.length + 1 > MAX_STORED && keptForStore.size > 0) {
+                    recordReadTruncated(ni);
+                    return;
+                  }
                   keptForStore.set(ni, piece);
                   sc += piece.length + 1;
                 };
@@ -923,6 +983,7 @@ export async function runAgenticRecall(opts: {
                 existing.item.score = Math.max(existing.item.score, 1.5);
                 existing.readByAgent = true;
                 existing.readContent = storedContent;
+                existing.readTruncatedBlocks = readTruncated;
                 if (focus) addFocusTerms(existing.focusTerms, focus);
               } else if (nodes.length) {
                 const firstUser = nodes.find((n) => n.role === 'user') || nodes[0];
@@ -936,6 +997,7 @@ export async function runAgenticRecall(opts: {
                     sessionId: sess.id,
                     sessionTitle: sess.title || '新对话',
                     nodeId: firstUser.id,
+                    blockId: resolveNodeBlockId(sess.id, firstUser.id),
                     kind: 'message',
                     snippet: String(firstUser.content || '').slice(0, 88),
                     score: 1.5,
@@ -947,6 +1009,7 @@ export async function runAgenticRecall(opts: {
                   focusTerms: fTerms,
                   readByAgent: true,
                   readContent: storedContent,
+                  readTruncatedBlocks: readTruncated,
                 });
               }
             }
@@ -980,6 +1043,9 @@ export async function runAgenticRecall(opts: {
               sessionId: loaded.meta.sessionId,
               blockId: loaded.meta.blockId,
               text: loaded.text,
+              totalChars: loaded.totalChars,
+              hasMore: loaded.hasMore,
+              nextOffset: loaded.nextOffset,
             });
           }
           const step: RecallTraceStep = {
@@ -1037,6 +1103,8 @@ export async function runAgenticRecall(opts: {
     const acceptedItems: RecallItem[] = [];
     const perRestFloor = Math.min(1800, Math.floor(sessionBudget / Math.max(1, finalEntries.length * 1.3)));
 
+    const selectedDetailIdSet = new Set<string>(selection.selectedDetailIds);
+
     for (let i = 0; i < finalEntries.length; i += 1) {
       const entry = finalEntries[i];
       const it = entry.item;
@@ -1052,12 +1120,52 @@ export async function runAgenticRecall(opts: {
         Math.max(perRestFloor, room - reserveForRest),
       );
       const nodeScope = it.sessionId === excludeSid ? allowCurrentNodes : null;
-      const body = renderSessionEvidence(it.sessionId, entry, Math.max(120, entryCap), nodeScope).trim();
+      const rendered = renderSessionEvidenceWithMeta(it.sessionId, entry, Math.max(120, entryCap), nodeScope);
+      const body = rendered.text.trim();
       if (!body) continue;
 
-      const clipped = body.length > room ? `${body.slice(0, Math.max(60, room - 1))}…` : body;
-      lines.push(head + clipped);
-      const used = head.length + clipped.length;
+      if (body.length > room && rendered.truncatedBlocks.size === 0) {
+        const fbBid = [...entry.hitBlockIds][0] || it.blockId || (it.nodeId ? resolveNodeBlockId(it.sessionId, it.nodeId) : null);
+        if (fbBid) rendered.truncatedBlocks.set(fbBid, body.length);
+      }
+
+      const footers: string[] = [];
+      if (rendered.truncatedBlocks.size > 0) {
+        const truncList = [...rendered.truncatedBlocks.entries()]
+          .slice(0, 4)
+          .map(([bid, chars]) => `blockId=${bid}（共 ${chars} 字）`)
+          .join('，');
+        footers.push(`[截断提示: ${truncList} — 如需完整原文做精细规划，可调用 memory_read_block(blockId, offset=0) 分页读全]`);
+      }
+      // 仅收集本条命中 Block 上尚未被图书管理员展开的 Tier 3 外部细节指针
+      const candidateBlockIds = new Set<string>([
+        ...entry.hitBlockIds,
+        ...rendered.truncatedBlocks.keys(),
+        ...(it.blockId ? [it.blockId] : []),
+      ]);
+      const unexpandedDetails: Array<{ id: string; toolName: string; title: string }> = [];
+      const seenDet = new Set<string>();
+      for (const bid of candidateBlockIds) {
+        for (const dm of listBlockDetails(bid)) {
+          if (selectedDetailIdSet.has(dm.id) || seenDet.has(dm.id)) continue;
+          seenDet.add(dm.id);
+          unexpandedDetails.push({ id: dm.id, toolName: dm.toolName, title: dm.title });
+          if (unexpandedDetails.length >= 4) break;
+        }
+        if (unexpandedDetails.length >= 4) break;
+      }
+      if (unexpandedDetails.length) {
+        footers.push(
+          `[未展开外部细节: ${unexpandedDetails.map((d) => `detailId=${d.id}(${d.toolName}:${d.title.slice(0, 30)})`).join(' ; ')} — 可调 memory_read_detail 读取]`,
+        );
+      }
+
+      const footerStr = footers.length ? `\n${footers.join('\n')}` : '';
+      const bodyRoom = footerStr && room > footerStr.length + 80 ? room - footerStr.length : room;
+      const clippedBody = body.length > bodyRoom ? `${body.slice(0, Math.max(60, bodyRoom - 1))}…` : body;
+      const finalEntry = footerStr && room > footerStr.length + 80 ? `${clippedBody}${footerStr}` : clippedBody;
+      lines.push(head + finalEntry);
+      const used = head.length + finalEntry.length;
       sessionBudget -= used;
       budget -= used;
       acceptedItems.push(it);
@@ -1074,15 +1182,31 @@ export async function runAgenticRecall(opts: {
           allowedSessionIds: allowedSessions,
           allowCurrentSessionNodeIds: allowCurrentNodes,
         });
-        return r ? { detailId: r.meta.id, sessionId: r.meta.sessionId, blockId: r.meta.blockId, text: r.text } : null;
+        return r
+          ? {
+              detailId: r.meta.id,
+              sessionId: r.meta.sessionId,
+              blockId: r.meta.blockId,
+              text: r.text,
+              totalChars: r.totalChars,
+              hasMore: r.hasMore,
+              nextOffset: r.nextOffset,
+            }
+          : null;
       })();
       if (!cached) continue;
       const detHead = '\n[外部细节证据]\n';
       const room = budget - detHead.length;
       if (room < 160) break;
-      const clipped = cached.text.length > room ? `${cached.text.slice(0, room - 1)}…` : cached.text;
-      lines.push(detHead + clipped);
-      budget -= detHead.length + clipped.length;
+      const detOver = cached.hasMore || cached.text.length > room;
+      const detNote = detOver
+        ? `\n[外部细节截断提示: detailId=${did} 原文共 ${cached.totalChars} 字；如需剩余内容可调 memory_read_detail(detailId="${did}", offset=${cached.nextOffset ?? 0}) 分页读全]`
+        : '';
+      const detBodyRoom = detNote && room > detNote.length + 80 ? room - detNote.length : room;
+      const clippedDet = cached.text.length > detBodyRoom ? `${cached.text.slice(0, detBodyRoom - 1)}…` : cached.text;
+      const finalDet = detNote && room > detNote.length + 80 ? `${clippedDet}${detNote}` : clippedDet;
+      lines.push(detHead + finalDet);
+      budget -= detHead.length + finalDet.length;
       if (!acceptedItems.some((x) => x.sessionId === cached.sessionId)) {
         const s = getSession(cached.sessionId);
         acceptedItems.push({

@@ -22,9 +22,11 @@ import {
   importProfileFacts,
   indexDetailMetaSlice,
   listBlockDetails,
+  listSessionBlockIndex,
   openStandaloneMemory,
   orchestrateCrossSessionRecall,
   readBlockDetail,
+  readBlockFull,
   saveBlockDetail,
   saveMemoryCheckpoint,
   upsertProfileFact,
@@ -145,6 +147,76 @@ test('standalone memory-manage: full 4-tier write, recall, export/import & priva
     assert.match(rec.recallBlock, /Shure SM7B/);
     assert.match(rec.recallBlock, /STANDALONE_MARKER_11/);
     assert.match(rec.recallBlock, /ORD_77889/);
+
+    // 6b. Paginated escape-hatch: oversized 12,000-char Block triggers truncation hint in Stage 0 and reads 100% losslessly via readBlockFull
+    const sLong = mem.createSession({ title: 'Long Architecture Spec' });
+    const uLong = mem.addNode(sLong.id, {
+      parentId: null,
+      role: 'user',
+      content: 'Write the complete PAGINATION_SPEC_ANCHOR_77 architecture plan.',
+    });
+    const tailMarker = 'FINAL_APPENDIX_SECRET_999';
+    const longAnswer = `${'SECTION_BODY_LINE_0123456789 '.repeat(420)}\n${tailMarker}`;
+    const aLong = mem.addNode(sLong.id, {
+      parentId: uLong.id,
+      role: 'assistant',
+      content: longAnswer,
+    });
+    const recLong = await orchestrateCrossSessionRecall({
+      query: 'PAGINATION_SPEC_ANCHOR_77 architecture plan',
+      sessionId: s3.id,
+      recall: true,
+    });
+    assert.match(recLong.recallBlock, /截断提示/, 'Oversized recalled Block must include truncation escape hint');
+    assert.match(recLong.recallBlock, new RegExp(`blockId=${aLong.id}`), 'Truncation hint must carry exact blockId');
+    assert.match(recLong.recallBlock, /memory_read_block/);
+
+    const idxEntries = listSessionBlockIndex(sLong.id);
+    assert.equal(idxEntries.length, 1);
+    assert.equal(idxEntries[0].blockId, aLong.id);
+    assert.equal(idxEntries[0].assistantChars, longAnswer.length);
+
+    let reassembled = '';
+    let nextOff = 0;
+    let pages = 0;
+    for (;;) {
+      const page = readBlockFull(aLong.id, { part: 'assistant', offset: nextOff, limit: 4000 });
+      assert.ok(page);
+      const headerEnd = page.text.indexOf('\n');
+      const bodyOnly = page.text.slice(headerEnd + 1);
+      reassembled += bodyOnly;
+      pages += 1;
+      if (!page.hasMore) break;
+      assert.ok(typeof page.nextOffset === 'number' && page.nextOffset > nextOff);
+      nextOff = page.nextOffset;
+      assert.ok(pages < 10, 'Pagination must terminate');
+    }
+    assert.ok(pages >= 3, `Expected multi-page read, got ${pages}`);
+    assert.equal(reassembled, longAnswer, 'Paginated readBlockFull must reconstruct 100% exact assistant content');
+
+    // Paginated readBlockDetail with explicit offset
+    const longDetailPayload = { output: `DETAIL_HEAD_${'X'.repeat(1600)}_DETAIL_TAIL_Z88` };
+    const dmLong = saveBlockDetail({
+      sessionId: sLong.id,
+      blockId: aLong.id,
+      nodeId: aLong.id,
+      kind: 'tool_call',
+      toolName: 'bash',
+      title: 'long output',
+      payload: longDetailPayload,
+    });
+    const dPage1 = readBlockDetail(dmLong.id, { offset: 0, limit: 700 });
+    assert.ok(dPage1 && dPage1.hasMore && typeof dPage1.nextOffset === 'number');
+    let dAll = dPage1.text.slice(dPage1.text.indexOf('\n') + 1);
+    let dOff = dPage1.nextOffset;
+    while (dOff !== null) {
+      const dp = readBlockDetail(dmLong.id, { offset: dOff, limit: 700 });
+      assert.ok(dp);
+      dAll += dp.text.slice(dp.text.indexOf('\n') + 1);
+      dOff = dp.nextOffset;
+    }
+    assert.match(dAll, /DETAIL_HEAD_/);
+    assert.match(dAll, /_DETAIL_TAIL_Z88/);
 
     // 7. Physical privacy cleanup on session delete
     const detDir = path.join(mem.detailsDir, s2.id);

@@ -17,7 +17,16 @@ import { getDetailsDir } from './host.js';
 import { getDb } from './host.js';
 import { getSession, pathOf } from './host.js';
 import { formatDateYmd, parseSearchQuery } from './tokenizer.js';
-import type { BlockDetailKind, BlockDetailMeta, BlockRecord, ChatNode, SessionTree } from './types.js';
+import type {
+  BlockDetailKind,
+  BlockDetailMeta,
+  BlockRecord,
+  ChatNode,
+  ReadBlockDetailResult,
+  ReadBlockFullResult,
+  SessionBlockIndexEntry,
+  SessionTree,
+} from './types.js';
 
 const SAFE_ID_RE = /^[\w-]+$/;
 const MAX_DETAIL_JSON_CHARS = 128_000;
@@ -440,8 +449,15 @@ export function saveBlockDetail(input: {
   };
 }
 
-function sliceAroundFocus(text: string, focus: string | undefined, budget: number): string {
-  if (text.length <= budget) return text;
+function sliceAroundFocusWithRange(
+  text: string,
+  focus: string | undefined,
+  budget: number,
+): { body: string; shownStart: number; shownEnd: number; hasMore: boolean; nextOffset: number | null } {
+  const total = text.length;
+  if (total <= budget) {
+    return { body: text, shownStart: 0, shownEnd: total, hasMore: false, nextOffset: null };
+  }
   const f = String(focus || '').trim();
   const tokens = f
     ? [...new Set([...parseSearchQuery(f).bm25Terms, ...f.split(/[\s,，、/;；]+/).filter((w) => w.length >= 2)])]
@@ -460,13 +476,26 @@ function sliceAroundFocus(text: string, focus: string | undefined, budget: numbe
   if (pos >= 0) {
     const before = Math.floor(budget * 0.35);
     let start = Math.max(0, pos - before);
-    let end = Math.min(text.length, start + budget);
+    let end = Math.min(total, start + budget);
     if (end - start < budget && start > 0) start = Math.max(0, end - budget);
-    return `${start > 0 ? '…' : ''}${text.slice(start, end).trim()}${end < text.length ? '…' : ''}`;
+    const body = `${start > 0 ? '…' : ''}${text.slice(start, end).trim()}${end < total ? '…' : ''}`;
+    return {
+      body,
+      shownStart: start,
+      shownEnd: end,
+      hasMore: end < total || start > 0,
+      nextOffset: end < total ? end : 0,
+    };
   }
   const head = Math.floor(budget * 0.58);
   const tail = Math.max(120, budget - head - 5);
-  return `${text.slice(0, head).trim()}\n…\n${text.slice(-tail).trim()}`;
+  return {
+    body: `${text.slice(0, head).trim()}\n…\n${text.slice(-tail).trim()}`,
+    shownStart: 0,
+    shownEnd: head,
+    hasMore: true,
+    nextOffset: head,
+  };
 }
 
 function formatDetailPayloadForModel(meta: BlockDetailMeta, rawJson: string): string {
@@ -522,17 +551,187 @@ function formatDetailPayloadForModel(meta: BlockDetailMeta, rawJson: string): st
   }
 }
 
-/** 懒加载并按 focus 裁剪某条 Tier 3 外部细节（强制带历史快照非实时标签） */
+/**
+ * 按 blockId 无损分页读取单轮 Q↔A Block 的完整原文（逃生口：打破流前召回截断上限）。
+ * 支持 part ('all' | 'user' | 'assistant')、offset/limit 精确翻页、前后相邻 Block 指针与挂载外部细节清单。
+ */
+export function readBlockFull(
+  blockId: string,
+  opts?: {
+    part?: 'all' | 'user' | 'assistant';
+    offset?: number;
+    limit?: number;
+    includeNeighbors?: boolean;
+    excludeSessionId?: string | null;
+    allowedSessionIds?: ReadonlySet<string> | null;
+    allowCurrentSessionNodeIds?: ReadonlySet<string> | null;
+  },
+): ReadBlockFullResult | null {
+  const id = String(blockId || '').trim();
+  if (!id || !SAFE_ID_RE.test(id)) return null;
+  const blk = getBlock(id);
+  if (!blk) return null;
+  const sess = getSession(blk.sessionId);
+  if (!sess) return null;
+
+  if (opts?.excludeSessionId && blk.sessionId === opts.excludeSessionId) {
+    const allowedCur = opts.allowCurrentSessionNodeIds;
+    const hitAllowed = Boolean(
+      allowedCur
+      && ((blk.userNodeId && allowedCur.has(blk.userNodeId)) || (blk.assistantNodeId && allowedCur.has(blk.assistantNodeId))),
+    );
+    if (!hitAllowed) return null;
+  }
+  if (opts?.allowedSessionIds && opts.allowedSessionIds.size && !opts.allowedSessionIds.has(blk.sessionId)) {
+    return null;
+  }
+
+  const nodeById = new Map<string, ChatNode>();
+  for (const n of sess.nodes || []) nodeById.set(n.id, n);
+  const uNode = blk.userNodeId ? nodeById.get(blk.userNodeId) : undefined;
+  const aNode = blk.assistantNodeId ? nodeById.get(blk.assistantNodeId) : undefined;
+  const uText = uNode ? String(uNode.content || '').trim() : '';
+  const aText = aNode ? String(aNode.content || '').trim() : '';
+
+  const part: 'all' | 'user' | 'assistant' =
+    opts?.part === 'user' || opts?.part === 'assistant' ? opts.part : 'all';
+
+  let fullText = '';
+  if (part === 'user') {
+    fullText = uText;
+  } else if (part === 'assistant') {
+    fullText = aText;
+  } else if (uText && aText) {
+    fullText = `[用户提问]\n${uText}\n\n[助手回复]\n${aText}`;
+  } else if (uText) {
+    fullText = `[用户提问]\n${uText}`;
+  } else if (aText) {
+    fullText = `[助手回复]\n${aText}`;
+  }
+
+  const rawOffset = Number(opts?.offset);
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0;
+  const rawLimit = Number(opts?.limit);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.max(500, Math.min(16_000, Math.floor(rawLimit)))
+    : 8_000;
+
+  const totalChars = fullText.length;
+  const shownStart = Math.min(offset, totalChars);
+  const slice = fullText.slice(shownStart, shownStart + limit);
+  const shownEnd = shownStart + slice.length;
+  const hasMore = shownEnd < totalChars;
+  const nextOffset = hasMore ? shownEnd : null;
+
+  const activeBlocks = getSessionActiveBlocks(blk.sessionId);
+  const pos = activeBlocks.findIndex((b) => b.id === blk.id);
+  const prevBlk = pos > 0 ? activeBlocks[pos - 1] : null;
+  const nextBlk = pos >= 0 && pos + 1 < activeBlocks.length ? activeBlocks[pos + 1] : null;
+  const prevBlockId = prevBlk ? prevBlk.id : null;
+  const nextBlockId = nextBlk ? nextBlk.id : null;
+
+  const makePreview = (b: BlockRecord | null): string | undefined => {
+    if (!b) return undefined;
+    const pu = b.userNodeId ? String(nodeById.get(b.userNodeId)?.content || '').replace(/\s+/g, ' ').trim() : '';
+    const pa = b.assistantNodeId ? String(nodeById.get(b.assistantNodeId)?.content || '').replace(/\s+/g, ' ').trim() : '';
+    const combined = [pu ? `Q: ${pu.slice(0, 110)}` : '', pa ? `A: ${pa.slice(0, 110)}` : ''].filter(Boolean).join(' | ');
+    return combined.slice(0, 240);
+  };
+  const prevPreview = opts?.includeNeighbors ? makePreview(prevBlk) : undefined;
+  const nextPreview = opts?.includeNeighbors ? makePreview(nextBlk) : undefined;
+
+  const details = listBlockDetails(blk.id).map((d) => ({
+    id: d.id,
+    kind: d.kind,
+    toolName: d.toolName,
+    title: d.title,
+    bytes: d.bytes,
+    sourceDate: formatDateYmd(d.sourceCreatedAt || d.createdAt) || '',
+  }));
+
+  const sourceDate = formatDateYmd(blk.updatedAt || blk.createdAt || sess.updatedAt) || '';
+  const turnTag = blk.turnIndex >= 0 ? `#${blk.turnIndex + 1}` : '?';
+  const progressTag = hasMore
+    ? `展示 ${shownStart}-${shownEnd}/${totalChars} 字 | 剩余 ${totalChars - shownEnd} 字可传 offset=${nextOffset} 续读`
+    : `展示 ${shownStart}-${shownEnd}/${totalChars} 字 | 已完整展示`;
+  const header = `[历史问答 Block 原文 · ${sourceDate || '未知日期'} | sessionId=${blk.sessionId} | 《${sess.title || '新对话'}》 | turn=${turnTag} | blockId=${blk.id} | ${progressTag}]\n`;
+
+  const footers: string[] = [];
+  if (details.length) {
+    footers.push(`[挂载外部细节: ${details.map((d) => `detailId=${d.id}(${d.toolName}, ${d.bytes}B)`).join(' ; ')}]`);
+  }
+  if (prevBlockId || nextBlockId) {
+    const navParts: string[] = [];
+    if (prevBlockId) navParts.push(`prevBlockId=${prevBlockId}${prevPreview ? ` (${prevPreview})` : ''}`);
+    if (nextBlockId) navParts.push(`nextBlockId=${nextBlockId}${nextPreview ? ` (${nextPreview})` : ''}`);
+    footers.push(`[相邻轮次: ${navParts.join(' | ')}]`);
+  }
+  const text = `${header}${slice}${footers.length ? `\n${footers.join('\n')}` : ''}`;
+
+  return {
+    blockId: blk.id,
+    sessionId: blk.sessionId,
+    sessionTitle: sess.title || '新对话',
+    turnIndex: blk.turnIndex,
+    sourceDate,
+    part,
+    userChars: uText.length,
+    assistantChars: aText.length,
+    totalChars,
+    shownStart,
+    shownEnd,
+    hasMore,
+    nextOffset,
+    prevBlockId,
+    nextBlockId,
+    ...(prevPreview !== undefined ? { prevPreview } : {}),
+    ...(nextPreview !== undefined ? { nextPreview } : {}),
+    details,
+    text,
+  };
+}
+
+/** 列出某条会话活跃路径上的全部 Block 轻量目录（不含完整正文，便于按需挑 blockId 精读） */
+export function listSessionBlockIndex(sessionId: string): SessionBlockIndexEntry[] {
+  const sid = String(sessionId || '').trim();
+  if (!sid || !SAFE_ID_RE.test(sid)) return [];
+  const sess = getSession(sid);
+  if (!sess) return [];
+  const nodeById = new Map<string, ChatNode>();
+  for (const n of sess.nodes || []) nodeById.set(n.id, n);
+  const activeBlocks = getSessionActiveBlocks(sid);
+  return activeBlocks.map((b) => {
+    const uRaw = b.userNodeId ? String(nodeById.get(b.userNodeId)?.content || '').trim() : '';
+    const aRaw = b.assistantNodeId ? String(nodeById.get(b.assistantNodeId)?.content || '').trim() : '';
+    const dets = b.hasDetails ? listBlockDetails(b.id) : [];
+    return {
+      blockId: b.id,
+      turnIndex: b.turnIndex,
+      sourceDate: formatDateYmd(b.updatedAt || b.createdAt || sess.updatedAt) || '',
+      userChars: uRaw.length,
+      assistantChars: aRaw.length,
+      userPreview: uRaw.replace(/\s+/g, ' ').slice(0, 160),
+      assistantPreview: aRaw.replace(/\s+/g, ' ').slice(0, 160),
+      hasDetails: b.hasDetails,
+      detailSummary: b.detailSummary || '',
+      detailIds: dets.map((d) => d.id),
+    };
+  });
+}
+
+/** 懒加载并按 focus 或精确 offset/limit 分页读取某条 Tier 3 外部细节（强制带历史快照非实时标签） */
 export function readBlockDetail(
   detailId: string,
   opts?: {
     focus?: string;
     maxChars?: number;
+    offset?: number;
+    limit?: number;
     excludeSessionId?: string | null;
     allowedSessionIds?: ReadonlySet<string> | null;
     allowCurrentSessionNodeIds?: ReadonlySet<string> | null;
   },
-): { meta: BlockDetailMeta; text: string } | null {
+): ReadBlockDetailResult | null {
   const id = String(detailId || '').trim();
   if (!id || !SAFE_ID_RE.test(id)) return null;
   const meta = rowToDetailMeta(getDb().get('blockDetails', { id }) as Record<string, unknown> | null);
@@ -555,12 +754,54 @@ export function readBlockDetail(
     return null;
   }
 
-  const maxChars = Math.max(400, Math.min(10_000, opts?.maxChars ?? 4000));
+  const rawLimit = opts?.limit !== undefined ? Number(opts.limit) : Number(opts?.maxChars ?? 4000);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.max(400, Math.min(16_000, Math.floor(rawLimit)))
+    : 4000;
   const dateYmd = formatDateYmd(meta.sourceCreatedAt || meta.createdAt) || '未知日期';
-  const header = `[历史外部细节快照 · ${dateYmd} · 非实时 | detailId=${meta.id} | ${meta.toolName} | ${meta.title}]\n`;
+  const baseHeader = `[历史外部细节快照 · ${dateYmd} · 非实时 | detailId=${meta.id} | ${meta.toolName} | ${meta.title}`;
   const formatted = formatDetailPayloadForModel(meta, rawJson).trim();
-  const body = sliceAroundFocus(formatted, opts?.focus, Math.max(200, maxChars - header.length));
-  return { meta, text: header + body };
+  const totalChars = formatted.length;
+  const hasExplicitOffset = opts?.offset !== undefined && Number.isFinite(Number(opts.offset));
+
+  let body = '';
+  let shownStart = 0;
+  let shownEnd = totalChars;
+  let hasMore = false;
+  let nextOffset: number | null = null;
+
+  if (hasExplicitOffset) {
+    const offset = Math.max(0, Math.floor(Number(opts!.offset)));
+    shownStart = Math.min(offset, totalChars);
+    // 精确分页模式下，limit 直接对应原文字符步长，确保连续 offset=nextOffset 无缝拼回完整原文
+    body = formatted.slice(shownStart, shownStart + limit);
+    shownEnd = shownStart + body.length;
+    hasMore = shownEnd < totalChars;
+    nextOffset = hasMore ? shownEnd : null;
+  } else {
+    const bodyBudget = Math.max(200, limit - baseHeader.length - 48);
+    const sliced = sliceAroundFocusWithRange(formatted, opts?.focus, bodyBudget);
+    body = sliced.body;
+    shownStart = sliced.shownStart;
+    shownEnd = sliced.shownEnd;
+    hasMore = sliced.hasMore;
+    nextOffset = sliced.nextOffset;
+  }
+
+  const rangeTag = hasMore
+    ? ` | 展示 ${shownStart}-${shownEnd}/${totalChars} 字（可用 offset=${nextOffset} 续读）`
+    : '';
+  const header = `${baseHeader}${rangeTag}]\n`;
+
+  return {
+    meta,
+    text: header + body,
+    totalChars,
+    shownStart,
+    shownEnd,
+    hasMore,
+    nextOffset,
+  };
 }
 
 /** 隐私清理：删除整条会话的 blocks、blockDetails 及磁盘 details/<sessionId>/ 目录 */
