@@ -9,7 +9,7 @@
  *     彻底消除旧版每 16 块全表扫描的 O(N²) 瓶颈。
  */
 import crypto from 'node:crypto';
-import { getDb, loadSurfaces } from './host.js';
+import { getDb, getMemoryHost, loadSurfaces } from './host.js';
 import { errorMessage } from './errors.js';
 import { buildContextualPrefix, chunkTextWithMeta, tokenizeForIndex } from './tokenizer.js';
 import { activeEmbeddingKey, embeddingConfigured, embedTexts, quantizeInt8 } from './embeddings.js';
@@ -676,6 +676,13 @@ export function backfillSearchIndex({ forceRebuild = false }: { forceRebuild?: b
 let vectorTimer: ReturnType<typeof setTimeout> | null = null;
 let vectorInFlight: Promise<{ embedded: number; failed: number }> | null = null;
 
+export function cancelScheduledVectorBackfill(): void {
+  if (vectorTimer) {
+    clearTimeout(vectorTimer);
+    vectorTimer = null;
+  }
+}
+
 export function scheduleVectorBackfill(delayMs = 120): void {
   if (!embeddingConfigured()) return;
   if (vectorTimer) return;
@@ -757,12 +764,16 @@ export async function runVectorBackfillPass({ drainAll = false }: { drainAll?: b
   const modelKey = activeEmbeddingKey();
   if (!modelKey) return { embedded: 0, failed: 0 };
 
-  const batchSize = drainAll ? 64 : 16;
+  const batchSize = drainAll ? 128 : 16;
+  const targetDb = getDb();
   const task = (async () => {
     let embedded = 0;
     let failed = 0;
+    let consecutiveErrors = 0;
+    let lastLogged = 0;
     for (;;) {
       const db = getDb();
+      if (db !== targetDb) break;
       const rows = fetchPendingVectorBatch(modelKey, batchSize);
       if (!rows.length) break;
       try {
@@ -775,6 +786,7 @@ export async function runVectorBackfillPass({ drainAll = false }: { drainAll?: b
           return (prefix ? `${prefix}\n${r.content}` : r.content).slice(0, 4000);
         });
         const res = await embedTexts(inputs);
+        if (getDb() !== targetDb) break;
         db.transaction(() => {
           for (let i = 0; i < rows.length; i += 1) {
             const q = quantizeInt8(res.vectors[i]);
@@ -801,10 +813,20 @@ export async function runVectorBackfillPass({ drainAll = false }: { drainAll?: b
           }
         });
         embedded += rows.length;
+        consecutiveErrors = 0;
+        if (drainAll && embedded - lastLogged >= 1280) {
+          lastLogged = embedded;
+          console.log(`[search-index] backfill progress: embedded=${embedded}`);
+        }
       } catch (err) {
-        failed += rows.length;
-        console.warn('[search-index] 后台向量化暂停：', errorMessage(err));
-        break;
+        consecutiveErrors += 1;
+        console.warn(`[search-index] 后台向量化重试(${consecutiveErrors}/5)：`, errorMessage(err));
+        if (!drainAll || consecutiveErrors >= 5) {
+          failed += rows.length;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, Math.min(15_000, 2000 * consecutiveErrors)));
+        continue;
       }
       if (!drainAll) {
         if (hasPendingVectors(modelKey)) scheduleVectorBackfill(350);
@@ -864,12 +886,14 @@ export function getSearchIndexStatus() {
   };
 }
 
-let hooksInstalled = false;
+const hookedHosts = new WeakSet<object>();
+let memoryHookInstalled = false;
 
 /** 挂接 sessions / memory 写穿透钩子并执行启动增量补建 */
 export function initSearchIndex(): void {
-  if (!hooksInstalled) {
-    hooksInstalled = true;
+  const host = getMemoryHost();
+  if (!hookedHosts.has(host as unknown as object)) {
+    hookedHosts.add(host as unknown as object);
     onSessionChange((evt) => {
       try {
         if (evt.type === 'node_upsert') {
@@ -895,13 +919,6 @@ export function initSearchIndex(): void {
         removeSessionChunks(sessionId);
       } catch { /* 淘汰清理尽力而为 */ }
     });
-    onMemoryChange((cp) => {
-      try {
-        indexMemoryCheckpoint(cp);
-      } catch (err) {
-        console.warn('[search-index] 工作记忆索引失败：', errorMessage(err));
-      }
-    });
     onSurfaceChange((evt) => {
       try {
         if (evt.type === 'surface_upsert') {
@@ -918,6 +935,16 @@ export function initSearchIndex(): void {
         }
       } catch (err) {
         console.warn('[search-index] 工作台索引同步失败：', errorMessage(err));
+      }
+    });
+  }
+  if (!memoryHookInstalled) {
+    memoryHookInstalled = true;
+    onMemoryChange((cp) => {
+      try {
+        indexMemoryCheckpoint(cp);
+      } catch (err) {
+        console.warn('[search-index] 工作记忆索引失败：', errorMessage(err));
       }
     });
   }

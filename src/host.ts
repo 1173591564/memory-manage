@@ -182,7 +182,32 @@ export function normalizeUsage(raw: unknown): Usage | null {
   const prompt_tokens = Number.isFinite(p) && p > 0 ? Math.floor(p) : 0;
   const completion_tokens = Number.isFinite(c) && c > 0 ? Math.floor(c) : 0;
   if (prompt_tokens === 0 && completion_tokens === 0) return null;
-  return { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens };
+
+  const out: Usage = {
+    prompt_tokens,
+    completion_tokens,
+    total_tokens: prompt_tokens + completion_tokens,
+  };
+  const ptDetails = u.prompt_tokens_details as { cached_tokens?: unknown } | undefined;
+  const rawHit = u.prompt_cache_hit_tokens ?? ptDetails?.cached_tokens;
+  const hitNum = rawHit !== undefined && rawHit !== null ? Number(rawHit) : NaN;
+  if (Number.isFinite(hitNum) && hitNum >= 0) {
+    out.prompt_cache_hit_tokens = Math.floor(hitNum);
+  }
+  const rawMiss = u.prompt_cache_miss_tokens;
+  const missNum = rawMiss !== undefined && rawMiss !== null ? Number(rawMiss) : NaN;
+  if (Number.isFinite(missNum) && missNum >= 0) {
+    out.prompt_cache_miss_tokens = Math.floor(missNum);
+  } else if (out.prompt_cache_hit_tokens !== undefined) {
+    out.prompt_cache_miss_tokens = Math.max(0, prompt_tokens - out.prompt_cache_hit_tokens);
+  }
+  const ctDetails = u.completion_tokens_details as { reasoning_tokens?: unknown } | undefined;
+  const rawReasoning = u.reasoning_tokens ?? ctDetails?.reasoning_tokens;
+  const reasoningNum = rawReasoning !== undefined && rawReasoning !== null ? Number(rawReasoning) : NaN;
+  if (Number.isFinite(reasoningNum) && reasoningNum >= 0) {
+    out.reasoning_tokens = Math.floor(reasoningNum);
+  }
+  return out;
 }
 
 export function computeSessionContextBudget(

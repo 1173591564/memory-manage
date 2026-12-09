@@ -9,6 +9,7 @@
  */
 import { getConfig } from './host.js';
 import { errorMessage, isAbortError } from './errors.js';
+import { isLocalUrl, resolveEndpointUrl } from './utils.js';
 
 const EMBED_TIMEOUT_MS = 20_000;
 const MAX_BATCH = 16;
@@ -26,10 +27,6 @@ export function getEmbeddingConfig(override?: Partial<EmbeddingConfig>): Embeddi
     apiKey: String(override?.apiKey ?? cfg.embeddingApiKey ?? '').trim(),
     model: String(override?.model ?? cfg.embeddingModel ?? '').trim(),
   };
-}
-
-function isLocalUrl(url: string): boolean {
-  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal)(:\d+)?(\/|$)/i.test(url);
 }
 
 /** 是否已配置可用的 Embedding 后端（本机 Ollama 允许免 API Key） */
@@ -169,37 +166,48 @@ export async function embedTexts(
   }
   if (!texts.length) return { vectors: [], dim: 0, model: c.model };
 
-  const all: Float32Array[] = [];
-  let dim = 0;
+  const batches: Array<{ start: number; items: string[] }> = [];
   for (let offset = 0; offset < texts.length; offset += MAX_BATCH) {
-    const batch = texts.slice(offset, offset + MAX_BATCH).map((t) => String(t || '').slice(0, 6000) || ' ');
+    batches.push({
+      start: offset,
+      items: texts.slice(offset, offset + MAX_BATCH).map((t) => String(t || '').slice(0, 6000) || ' '),
+    });
+  }
+
+  const endpoint = resolveEndpointUrl(c.baseUrl, 'embeddings', /\/embeddings$/i);
+  const groupCtl = new AbortController();
+  const onOuterAbort = () => groupCtl.abort();
+  opts?.signal?.addEventListener('abort', onOuterAbort, { once: true });
+  if (opts?.signal?.aborted) groupCtl.abort();
+
+  const embedOneBatch = async (batch: string[]): Promise<{ vectors: Float32Array[]; dim: number }> => {
     let attempt = 0;
     for (;;) {
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), EMBED_TIMEOUT_MS);
       const onAbort = () => ctl.abort();
-      opts?.signal?.addEventListener('abort', onAbort, { once: true });
-      if (opts?.signal?.aborted) ctl.abort();
+      groupCtl.signal.addEventListener('abort', onAbort, { once: true });
+      if (groupCtl.signal.aborted) ctl.abort();
 
       try {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (c.apiKey) headers.Authorization = `Bearer ${c.apiKey}`;
-        const res = await fetch(`${c.baseUrl}/embeddings`, {
+        const res = await fetch(endpoint, {
           method: 'POST',
           signal: ctl.signal,
           headers,
           body: JSON.stringify({ model: c.model, input: batch }),
         });
         if (!res.ok) {
-          // 遇到 429 限流或 502/503/504 瞬时抖动时最多指数退避重试 2 次（测试超时/取消时不重试）
-          if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < 2 && !opts?.signal?.aborted) {
+          // 遇到 429 限流或 502/503/504 瞬时抖动时最多指数退避重试 3 次（测试超时/取消时不重试）
+          if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < 3 && !groupCtl.signal.aborted) {
             const retryAfterSec = Number(res.headers.get('retry-after') || 0);
-            const waitMs = retryAfterSec > 0 && retryAfterSec <= 10
+            const waitMs = retryAfterSec > 0 && retryAfterSec <= 15
               ? retryAfterSec * 1000
-              : (attempt === 0 ? 800 : 2000);
+              : Math.min(8000, 1000 * Math.pow(2, attempt));
             attempt += 1;
             clearTimeout(timer);
-            opts?.signal?.removeEventListener('abort', onAbort);
+            groupCtl.signal.removeEventListener('abort', onAbort);
             await new Promise((r) => setTimeout(r, waitMs));
             continue;
           }
@@ -215,34 +223,72 @@ export async function embedTexts(
         if (rows.length !== batch.length) {
           throw new Error(`Embedding 返回条数不匹配（期望 ${batch.length}，实际 ${rows.length}）`);
         }
+        const vecs: Float32Array[] = [];
+        let batchDim = 0;
         for (const r of rows) {
           if (!Array.isArray(r.embedding) || !r.embedding.length) {
             throw new Error('Embedding 返回了空向量');
           }
           const vec = normalizeVector(r.embedding);
-          if (!dim) dim = vec.length;
-          all.push(vec);
+          if (!batchDim) batchDim = vec.length;
+          vecs.push(vec);
         }
-        break;
+        return { vectors: vecs, dim: batchDim };
       } catch (err) {
         if (isAbortError(err)) {
-          // 上游偶发连接挂起触发内部超时（非调用方主动取消）时重试 1 次，降低后台批量向量化偶发掉点
-          if (!opts?.signal?.aborted && attempt < 1) {
+          if (opts?.signal?.aborted) {
+            throw Object.assign(new Error('Embedding 请求已取消'), { status: 499, isUserError: true });
+          }
+          if (!groupCtl.signal.aborted && attempt < 2) {
             attempt += 1;
             clearTimeout(timer);
-            opts?.signal?.removeEventListener('abort', onAbort);
-            await new Promise((r) => setTimeout(r, 1000));
+            groupCtl.signal.removeEventListener('abort', onAbort);
+            await new Promise((r) => setTimeout(r, 1000 * attempt));
             continue;
           }
           throw Object.assign(new Error('Embedding 请求超时'), { status: 504, isUserError: true });
         }
         if ((err as { isUserError?: boolean })?.isUserError) throw err;
+        if (!groupCtl.signal.aborted && attempt < 2) {
+          attempt += 1;
+          clearTimeout(timer);
+          groupCtl.signal.removeEventListener('abort', onAbort);
+          await new Promise((r) => setTimeout(r, 1000 * attempt));
+          continue;
+        }
         throw Object.assign(new Error(`连接 Embedding 失败：${errorMessage(err)}`), { status: 502, isUserError: true });
       } finally {
         clearTimeout(timer);
-        opts?.signal?.removeEventListener('abort', onAbort);
+        groupCtl.signal.removeEventListener('abort', onAbort);
       }
     }
+  };
+
+  const all: Float32Array[] = new Array(texts.length);
+  let dim = 0;
+  const maxConc = batches.length > 1 ? 4 : 1;
+  let cursor = 0;
+  const worker = async () => {
+    try {
+      while (cursor < batches.length && !groupCtl.signal.aborted) {
+        const idx = cursor;
+        cursor += 1;
+        const b = batches[idx];
+        const out = await embedOneBatch(b.items);
+        if (!dim && out.dim) dim = out.dim;
+        for (let i = 0; i < out.vectors.length; i += 1) {
+          all[b.start + i] = out.vectors[i];
+        }
+      }
+    } catch (err) {
+      groupCtl.abort();
+      throw err;
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(maxConc, batches.length) }, () => worker()));
+  } finally {
+    opts?.signal?.removeEventListener('abort', onOuterAbort);
   }
 
   return { vectors: all, dim, model: c.model };
@@ -251,7 +297,7 @@ export async function embedTexts(
 /** 供设置页「测试 Embedding」使用，返回向量维度与耗时 */
 export async function testEmbeddingConnection(override?: Partial<EmbeddingConfig>) {
   const t0 = Date.now();
-  const res = await embedTexts(['Workbot 混合语义检索连通性测试'], { config: override });
+  const res = await embedTexts(['memory-manage 混合语义检索连通性测试'], { config: override });
   return {
     ok: true,
     model: res.model,

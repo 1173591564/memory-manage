@@ -476,6 +476,7 @@ export async function ensureDomainMemory({
   runtimeConfig = {},
   skipEmbed = false,
   forceRebuild = false,
+  onUsage,
 }) {
   const manifestPath = path.join(cacheDir, 'manifest.json');
   const expectedSig = `${INGEST_SCHEMA_VERSION}|${domain}|${haystackIds.length}|${haystackIds[0]}|${haystackIds[haystackIds.length - 1]}`;
@@ -496,33 +497,60 @@ export async function ensureDomainMemory({
 
   const mem = openStandaloneMemory({
     dataDir: cacheDir,
-    config: skipEmbed ? { ...runtimeConfig, embeddingBaseUrl: '', embeddingApiKey: '' } : runtimeConfig,
+    config: (skipEmbed || needIngest)
+      ? { ...runtimeConfig, embeddingBaseUrl: '', embeddingApiKey: '' }
+      : runtimeConfig,
+    onUsage,
   });
 
   let manifest = null;
   if (needIngest) {
     const t0 = Date.now();
-    const targetSet = new Set(haystackIds);
-    const trajMap = await loadTrajectoriesByIds(trajectoriesPath, targetSet);
-    if (trajMap.size !== targetSet.size) {
-      throw new Error(`Expected ${targetSet.size} trajectories for ${domain}, found ${trajMap.size}`);
+    const indexById = new Map();
+    for (let i = 0; i < haystackIds.length; i += 1) {
+      if (!indexById.has(haystackIds[i])) indexById.set(haystackIds[i], i);
     }
     const baseMs = Date.UTC(2026, 0, 1);
+    let ingestedCount = 0;
     let totalSteps = 0;
     let totalEpisodes = 0;
     let totalDetails = 0;
     let droppedSteps = 0;
     let rawTreeChars = 0;
     let storedDetailBytes = 0;
-    for (let i = 0; i < haystackIds.length; i += 1) {
-      const traj = trajMap.get(haystackIds[i]);
-      const r = ingestTrajectoryIntoMemory(mem, traj, baseMs + i * 3_600_000);
+
+    // Stream line-by-line and ingest each matched trajectory immediately inside one SQLite tx so RAM & time stay linear O(N)
+    const rl = readline.createInterface({
+      input: fs.createReadStream(trajectoriesPath, { encoding: 'utf8' }),
+      crlfDelay: Infinity,
+    });
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      const idMatch = /^\{"id"\s*:\s*"([^"]+)"/.exec(line);
+      if (idMatch && !indexById.has(idMatch[1])) continue;
+      const traj = JSON.parse(line);
+      const orderIdx = indexById.get(traj.id);
+      if (orderIdx === undefined) continue;
+      indexById.delete(traj.id);
+      const r = mem.db.transaction(() => ingestTrajectoryIntoMemory(mem, traj, baseMs + orderIdx * 3_600_000));
+      ingestedCount += 1;
       totalSteps += r.steps;
       totalEpisodes += r.episodes;
       totalDetails += r.details;
       droppedSteps += r.droppedSteps || 0;
       rawTreeChars += r.rawTreeChars || 0;
       storedDetailBytes += r.storedDetailBytes || 0;
+      if (ingestedCount % 100 === 0 || ingestedCount === haystackIds.length) {
+        console.log(`[lme-v2][${domain}][ingest] ${ingestedCount}/${haystackIds.length} trajectories (episodes=${totalEpisodes}, details=${totalDetails}, elapsed=${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+      }
+      if (indexById.size === 0) break;
+    }
+    rl.close();
+    if (indexById.size > 0) {
+      throw new Error(`Expected ${haystackIds.length} trajectories for ${domain}, missing ${indexById.size}`);
+    }
+    if (!skipEmbed) {
+      mem.setConfig(runtimeConfig);
     }
     const rawTreeMB = Number((rawTreeChars / (1024 * 1024)).toFixed(2));
     const storedDetailMB = Number((storedDetailBytes / (1024 * 1024)).toFixed(2));

@@ -19,6 +19,7 @@ import { getSession, listSessionHeads, pathOf } from './host.js';
 import { getBlock, getSessionActiveBlocks } from './block-store.js';
 import { formatDateYmd, normalizeText, parseSearchQuery } from './tokenizer.js';
 import { recordUsage } from './host.js';
+import { extractJsonObject, isDeepSeekModel, resolveEndpointUrl, SAFE_ID_RE } from './utils.js';
 import type { ProfileRecallItem, UserProfileCategory, UserProfileFact } from './types.js';
 
 export const PROFILE_CATEGORIES: readonly UserProfileCategory[] = [
@@ -410,7 +411,7 @@ export async function matchProfileFacts(
   opts?: { limit?: number; minSim?: number; includePinned?: boolean; allowedSessionIds?: ReadonlySet<string> | null },
 ): Promise<{ items: ProfileRecallItem[]; promptBlock: string }> {
   const db = getDb();
-  const allowedSessions = opts?.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
+  const allowedSessions = opts?.allowedSessionIds ?? null;
   const rows = ((db.all('userProfileFacts') as StoredProfileRow[]) || []).filter((r) => {
     if (!r || !r.fact) return false;
     if (allowedSessions && !(r.pinned === true || r.pinned === 1)) {
@@ -541,7 +542,7 @@ export async function matchProfileFacts(
   };
 }
 
-const EXTRACT_PROFILE_SYSTEM_PROMPT = `你是 Workbot 的跨会话用户长期画像提炼引擎。你的职责是从用户的历史发言中，提炼真正持久、有跨对话复用价值的个人事实与偏好，并与已有画像增量合并。
+const EXTRACT_PROFILE_SYSTEM_PROMPT = `你是跨会话用户长期画像提炼引擎。你的职责是从用户的历史发言中，提炼真正持久、有跨对话复用价值的个人事实与偏好，并与已有画像增量合并。
 
 请严格输出单个合法 JSON 对象（不要输出 Markdown 围栏或多余解释）：
 {
@@ -562,26 +563,6 @@ const EXTRACT_PROFILE_SYSTEM_PROMPT = `你是 Workbot 的跨会话用户长期�
 3. 不要重复添加已有画像里语义相同的条目；单次最多新增 4 条，每条不超过 120 字。
 4. **严格保持与用户原发言一致的语言**：英文发言必须用英文输出 fact，中文发言必须用中文输出 fact（中英混杂保留原文专有名词与型号），严禁将英文原话翻译成中文导致跨语种语义失配与专名失真。
 5. **每条画像必须自包含完整限定语境**：不要把强关联信息拆成互相缺主语的碎卡（例如偏好某类活动/工具/酒店/内容时，应在同一条里一并写明核心实体、目标语言、具体设施或约束条件）。`;
-
-function extractJsonObject(text: string): Record<string, unknown> | null {
-  const raw = String(text || '').trim();
-  if (!raw) return null;
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : raw;
-  try {
-    const p = JSON.parse(candidate);
-    if (p && typeof p === 'object' && !Array.isArray(p)) return p as Record<string, unknown>;
-  } catch { /* fallback */ }
-  const a = candidate.indexOf('{');
-  const b = candidate.lastIndexOf('}');
-  if (a >= 0 && b > a) {
-    try {
-      const p = JSON.parse(candidate.slice(a, b + 1));
-      if (p && typeof p === 'object' && !Array.isArray(p)) return p as Record<string, unknown>;
-    } catch { /* ignore */ }
-  }
-  return null;
-}
 
 function profileExtractModel(): string {
   return (process.env.PROFILE_EXTRACT_MODEL || 'deepseek-flash').trim() || 'deepseek-flash';
@@ -640,7 +621,16 @@ export async function extractProfileFromSession(
 
   const model = profileExtractModel();
   try {
-    const endpoint = `${String(cfg.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '')}/chat/completions`;
+    const endpoint = resolveEndpointUrl(String(cfg.baseUrl || 'https://api.deepseek.com'), 'chat/completions', /\/chat\/completions$/i);
+    const reqBody: Record<string, unknown> = {
+      model,
+      stream: false,
+      messages: [
+        { role: 'system', content: EXTRACT_PROFILE_SYSTEM_PROMPT },
+        { role: 'user', content: userPayload },
+      ],
+    };
+    if (isDeepSeekModel(model)) reqBody.thinking = { type: 'disabled' };
     const res = await fetch(endpoint, {
       method: 'POST',
       signal: ctl.signal,
@@ -648,15 +638,7 @@ export async function extractProfileFromSession(
         'Content-Type': 'application/json',
         Authorization: `Bearer ${cfg.apiKey}`,
       },
-      body: JSON.stringify({
-        model,
-        thinking: { type: 'disabled' },
-        stream: false,
-        messages: [
-          { role: 'system', content: EXTRACT_PROFILE_SYSTEM_PROMPT },
-          { role: 'user', content: userPayload },
-        ],
-      }),
+      body: JSON.stringify(reqBody),
     });
     if (!res.ok) {
       const raw = await res.text().catch(() => '');
@@ -736,12 +718,12 @@ export async function extractProfileFromSession(
       }
     }
     if (Array.isArray(parsed.add)) {
+      const knownIds = new Set(listProfileFacts().map((f) => f.id));
       for (const item of parsed.add.slice(0, 5)) {
         if (!item || typeof item !== 'object') continue;
         const rec = item as Record<string, unknown>;
         const factText = cleanFactText(rec.fact);
         if (factText.length < 2) continue;
-        const before = listProfileFacts().length;
         const saved = await upsertProfileFact({
           category: normalizeProfileCategory(rec.category),
           fact: factText,
@@ -750,7 +732,10 @@ export async function extractProfileFromSession(
           syncVector: false,
         });
         touchedIds.push(saved.id);
-        if (listProfileFacts().length > before) added += 1;
+        if (!knownIds.has(saved.id)) {
+          added += 1;
+          knownIds.add(saved.id);
+        }
       }
     }
 
@@ -804,8 +789,6 @@ export function exportAllProfileFacts(): UserProfileFact[] {
   return listProfileFacts();
 }
 
-const SAFE_PROFILE_ID_RE = /^[\w-]+$/;
-
 /**
  * 同步导入长期用户画像（供 /api/import 事务内调用，幂等去重、防悬空指针）。
  * 向量由调用方在事务提交后异步补齐（syncProfileFactVectors）。
@@ -839,7 +822,7 @@ export function importProfileFacts(
       skipped += 1;
       continue;
     }
-    const rawId = typeof obj.id === 'string' && SAFE_PROFILE_ID_RE.test(obj.id.trim())
+    const rawId = typeof obj.id === 'string' && SAFE_ID_RE.test(obj.id.trim())
       ? obj.id.trim()
       : '';
     const normFact = normalizeText(fact);
@@ -853,10 +836,10 @@ export function importProfileFacts(
     const pinned = obj.pinned === true || obj.pinned === 1;
     const rawConf = Number(obj.confidence);
     const confidence = Number.isFinite(rawConf) ? Math.max(0.1, Math.min(1, rawConf)) : 0.85;
-    const rawSid = typeof obj.sourceSessionId === 'string' && SAFE_PROFILE_ID_RE.test(obj.sourceSessionId.trim())
+    const rawSid = typeof obj.sourceSessionId === 'string' && SAFE_ID_RE.test(obj.sourceSessionId.trim())
       ? obj.sourceSessionId.trim()
       : null;
-    const rawBid = typeof obj.sourceBlockId === 'string' && SAFE_PROFILE_ID_RE.test(obj.sourceBlockId.trim())
+    const rawBid = typeof obj.sourceBlockId === 'string' && SAFE_ID_RE.test(obj.sourceBlockId.trim())
       ? obj.sourceBlockId.trim()
       : null;
     const sidValid = Boolean(rawSid && (!validSessionIds || validSessionIds.has(rawSid)));
@@ -894,6 +877,12 @@ export function importProfileFacts(
 const lastExtractedTurnCount = new Map<string, number>();
 const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightSessions = new Set<string>();
+
+export function clearProfileExtractionTimers(): void {
+  for (const t of pendingTimers.values()) clearTimeout(t);
+  pendingTimers.clear();
+  lastExtractedTurnCount.clear();
+}
 
 export function scheduleProfileExtraction(sessionId: string, delayMs = 12_000): void {
   const cfg = getConfig();

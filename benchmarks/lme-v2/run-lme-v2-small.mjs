@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * LongMemEval-V2 Small Minimal Baseline Harness for `memory-manage (mvp-3)`.
+ * LongMemEval-V2 Benchmark Harness (`small` / `medium`) for `memory-manage (mvp-3)`.
  *
- * Uses unmodified `mvp-3` APIs:
- *   - L2 episodic Blocks + L3 cold `accessibility_tree` snapshots (`ingest.mjs`)
- *   - Unified `orchestrateCrossSessionRecall` (`--mode auto | stage0 | agentic`)
- *   - Official `DOMAIN_SYSTEM_PROMPTS`, `qa_eval_metrics` scorer & `LAFS` frontier (`scorer.mjs`)
+ * Uses `mvp-3` public APIs:
+ *   - L2 episodic Blocks + L3 Git-style pruned/diff `accessibility_tree` archive & `detail_fts` (`ingest.mjs`)
+ *   - Unified `orchestrateCrossSessionRecall` (`--mode auto | stage0 | agentic`) + optional `--reader-verify`
+ *   - Official `DOMAIN_SYSTEM_PROMPTS`, `qa_eval_metrics` scorer, `LAFS` frontier (`scorer.mjs`) & 3-way RMB billing
  *
  * When `--domain all` is passed, runs `enterprise` and `web` in separate child processes so each
- * domain owns a clean `vectorSlab` and hook lifecycle, then merges metrics and computes LAFS Gain.
+ * domain runs in an isolated heap, then merges metrics and computes official LAFS Gain.
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -65,6 +65,7 @@ function findDefaultDataRoot() {
 
 function parseArgs(argv) {
   const opts = {
+    tier: 'small',
     domain: 'all',
     mode: 'auto',
     dataRoot: findDefaultDataRoot(),
@@ -102,7 +103,8 @@ function parseArgs(argv) {
       i += 1;
       return argv[i];
     };
-    if (a === '--domain') opts.domain = next();
+    if (a === '--tier') opts.tier = next();
+    else if (a === '--domain') opts.domain = next();
     else if (a === '--mode') opts.mode = next();
     else if (a === '--data-root') opts.dataRoot = path.resolve(next());
     else if (a === '--cache-root') opts.cacheRoot = path.resolve(next());
@@ -134,6 +136,7 @@ function parseArgs(argv) {
     else if (a === '--resume') opts.resume = true;
     else if (a === '--help' || a === '-h') {
       console.log(`Usage: node run-lme-v2-small.mjs [options]
+  --tier small|medium              Benchmark tier (default: small)
   --domain enterprise|web|all      Domain to evaluate (default: all)
   --mode auto|stage0|agentic       Recall operating mode (default: auto)
   --text-only | --include-images   422 text-only (default) or all 451 with screenshots
@@ -150,7 +153,7 @@ function parseArgs(argv) {
   --judge-model <name>             Judge LLM model (default: env LME_V2_JUDGE_MODEL or deepseek-flash)
   --judge-base-url <url>           Optional separate Judge OpenAI-compatible base URL
   --judge-api-key-env <ENV>        Optional env var name holding Judge API key
-  --reasoning-effort none|low|medium|high
+  --reasoning-effort none|low|medium|high|adaptive
   --reader-verify                  Enable read-only verify escape-hatch tools for the reader model
   --verify-max-rounds <n>          Max reader verify tool rounds (default: 3)
   --concurrency <n>                Concurrent QA requests (default: 10)
@@ -168,6 +171,9 @@ function parseArgs(argv) {
     }
   }
 
+  if (!['small', 'medium'].includes(opts.tier)) {
+    throw new Error(`Invalid --tier: ${opts.tier}`);
+  }
   if (!['enterprise', 'web', 'all'].includes(opts.domain)) {
     throw new Error(`Invalid --domain: ${opts.domain}`);
   }
@@ -175,10 +181,10 @@ function parseArgs(argv) {
     throw new Error(`Invalid --mode: ${opts.mode}`);
   }
   if (!opts.cacheRoot) {
-    opts.cacheRoot = path.resolve(opts.dataRoot, '../lme-v2-small-cache');
+    opts.cacheRoot = path.resolve(opts.dataRoot, `../lme-v2-${opts.tier}-cache`);
   }
   if (!opts.outputDir) {
-    const tag = `${opts.mode}${opts.readerVerify ? '-verify' : ''}-${opts.includeImages ? 'all451' : 'text422'}`;
+    const tag = `${opts.tier}-${opts.mode}${opts.readerVerify ? '-verify' : ''}-${opts.includeImages ? 'all451' : 'text422'}`;
     opts.outputDir = path.resolve(opts.dataRoot, `runs/mvp3-baseline-${tag}`);
   }
   return opts;
@@ -200,9 +206,9 @@ function resolveRuntimeConfig() {
   };
 }
 
-function loadQuestionsAndHaystack(dataRoot, domain, includeImages, limit, ids) {
+function loadQuestionsAndHaystack(dataRoot, tier, domain, includeImages, limit, ids) {
   const qPath = path.join(dataRoot, 'questions.jsonl');
-  const hPath = path.join(dataRoot, 'haystacks/lme_v2_small.json');
+  const hPath = path.join(dataRoot, `haystacks/lme_v2_${tier}.json`);
   const allQuestions = fs
     .readFileSync(qPath, 'utf8')
     .trim()
@@ -216,13 +222,24 @@ function loadQuestionsAndHaystack(dataRoot, domain, includeImages, limit, ids) {
   if (ids) filtered = filtered.filter((q) => ids.has(q.id));
   if (limit > 0) filtered = filtered.slice(0, limit);
 
-  // Small tier: all questions within a domain share one ordered 100-trajectory haystack
+  // Union of all trajectories in this domain+tier (on small, identical to the single shared 100-traj list;
+  // on medium, each question enforces its own 500-traj allowedSessionIds subset at query time).
   const domainAll = allQuestions.filter((q) => q.domain === domain);
-  const sharedHaystackIds = domainAll.length ? haystackMap[domainAll[0].id] : [];
-  if (!sharedHaystackIds || !sharedHaystackIds.length) {
-    throw new Error(`No haystack found for domain=${domain}`);
+  const unionHaystackIds = [];
+  const seen = new Set();
+  for (const q of domainAll) {
+    const arr = haystackMap[q.id] || [];
+    for (const tid of arr) {
+      if (tid && !seen.has(tid)) {
+        seen.add(tid);
+        unionHaystackIds.push(tid);
+      }
+    }
   }
-  return { questions: filtered, sharedHaystackIds };
+  if (!unionHaystackIds.length) {
+    throw new Error(`No haystack found for tier=${tier} domain=${domain}`);
+  }
+  return { questions: filtered, unionHaystackIds, haystackMap };
 }
 
 function imageToDataUrl(dataRoot, relImg) {
@@ -248,13 +265,17 @@ async function callChatCompletion({
   onRateLimit,
 }) {
   if (!apiKey) throw new Error('Missing API key (set DEEPSEEK_API_KEY, OPENAI_API_KEY, or --reader-api-key-env)');
-  const endpoint = baseUrl.endsWith('/v1') ? `${baseUrl}/chat/completions` : `${baseUrl}/v1/chat/completions`;
+  const endpoint = /\/chat\/completions$/i.test(baseUrl)
+    ? baseUrl
+    : baseUrl.endsWith('/v1')
+      ? `${baseUrl}/chat/completions`
+      : `${baseUrl}/v1/chat/completions`;
   const body = { model, messages, max_tokens: maxTokens };
   if (typeof enableThinking === 'boolean') {
     body.enable_thinking = enableThinking;
   } else if (reasoningEffort && reasoningEffort !== 'none') {
     body.reasoning_effort = reasoningEffort;
-  } else if (reasoningEffort === 'none') {
+  } else if (reasoningEffort === 'none' && /^deepseek/i.test(String(model || ''))) {
     body.thinking = { type: 'disabled' };
   }
   if (typeof temperature === 'number' && Number.isFinite(temperature)) body.temperature = temperature;
@@ -367,6 +388,42 @@ async function runReaderWithOptionalVerify({
     accUsage.reasoning_tokens += Number(u?.reasoning_tokens || 0);
   };
 
+  const effortForTurn = (round, isFinalSynthesis, toolCountSoFar) => {
+    if (reasoningEffort !== 'adaptive') return reasoningEffort;
+    if (!readerVerify) return 'medium';
+    if (isFinalSynthesis) return 'high';
+    if (round === 0) return 'medium';
+    if (round === 1 && toolCountSoFar <= 2) return 'medium';
+    return 'high';
+  };
+
+  const recoverIfEmpty = async (content, convMessages) => {
+    if (content && content.trim()) return { content, usedFallback: false };
+    const fbConv = [
+      ...convMessages,
+      {
+        role: 'user',
+        content:
+          'Your previous reasoning exhausted the token budget without producing a final answer. ' +
+          'Output ONLY your concise final answer inside \\boxed{} now.',
+      },
+    ];
+    const fbRes = await callChatCompletion({
+      baseUrl: readerBaseUrl,
+      apiKey: readerApiKey,
+      model: readerModel,
+      messages: fbConv,
+      maxTokens: 2048,
+      reasoningEffort: 'low',
+      enableThinking: readerEnableThinking,
+      temperature: readerTemperature,
+      topP: readerTopP,
+      onRateLimit,
+    });
+    addUsage(fbRes.usage);
+    return { content: fbRes.content, usedFallback: true };
+  };
+
   if (!readerVerify) {
     const res = await callChatCompletion({
       baseUrl: readerBaseUrl,
@@ -374,14 +431,22 @@ async function runReaderWithOptionalVerify({
       model: readerModel,
       messages,
       maxTokens,
-      reasoningEffort,
+      reasoningEffort: effortForTurn(0, false, 0),
       enableThinking: readerEnableThinking,
       temperature: readerTemperature,
       topP: readerTopP,
       onRateLimit,
     });
     addUsage(res.usage);
-    return { content: res.content, usage: accUsage, verifyCalls: [], verifyDurationSec: 0 };
+    const recovered = await recoverIfEmpty(res.content, messages);
+    return {
+      content: recovered.content,
+      usage: accUsage,
+      verifyCalls: [],
+      verifyDurationSec: 0,
+      stopLossTriggered: false,
+      emptyFallbackUsed: recovered.usedFallback,
+    };
   }
 
   const conv = [...messages];
@@ -389,9 +454,18 @@ async function runReaderWithOptionalVerify({
   const maxToolCalls = 6;
   let totalToolCalls = 0;
   let verifyDurationSec = 0;
+  let consecutiveZeroStrictSearches = 0;
+  let totalDetailSearches = 0;
+  let totalDetailReads = 0;
+  let searchDisabled = false;
 
   for (let round = 0; round < verifyMaxRounds; round += 1) {
     const allowTools = totalToolCalls < maxToolCalls;
+    const activeTools = allowTools
+      ? (searchDisabled
+          ? MEMORY_VERIFY_TOOLS.filter((t) => t.function.name !== 'memory_search_details')
+          : MEMORY_VERIFY_TOOLS)
+      : undefined;
     const t0 = performance.now();
     const res = await callChatCompletion({
       baseUrl: readerBaseUrl,
@@ -399,17 +473,25 @@ async function runReaderWithOptionalVerify({
       model: readerModel,
       messages: conv,
       maxTokens,
-      reasoningEffort,
+      reasoningEffort: effortForTurn(round, false, totalToolCalls),
       enableThinking: readerEnableThinking,
       temperature: readerTemperature,
       topP: readerTopP,
-      tools: allowTools ? MEMORY_VERIFY_TOOLS : undefined,
+      tools: activeTools,
       onRateLimit,
     });
     addUsage(res.usage);
 
     if (!res.toolCalls.length || !allowTools) {
-      return { content: res.content, usage: accUsage, verifyCalls, verifyDurationSec };
+      const recovered = await recoverIfEmpty(res.content, conv);
+      return {
+        content: recovered.content,
+        usage: accUsage,
+        verifyCalls,
+        verifyDurationSec,
+        stopLossTriggered: searchDisabled,
+        emptyFallbackUsed: recovered.usedFallback,
+      };
     }
 
     const assistantMsg = {
@@ -434,9 +516,41 @@ async function runReaderWithOptionalVerify({
       let toolOut;
       if (totalToolCalls >= maxToolCalls) {
         toolOut = { ok: false, tool: fnName, text: '已达到单题核验调用上限，请基于已有核验证据给出最终 \\boxed{} 答案。' };
+      } else if (fnName === 'memory_search_details' && searchDisabled) {
+        toolOut = {
+          ok: false,
+          tool: fnName,
+          text: '已触发连续 0 精确命中止损，memory_search_details 已禁用；请改用 memory_read_detail 直接核验最相关页面或直接给出最终 \\boxed{} 答案。',
+        };
       } else {
         totalToolCalls += 1;
         toolOut = executeMemoryVerifyTool(fnName, rawArgs, verifyScope);
+        if (fnName === 'memory_read_detail' || fnName === 'memory_read_block') {
+          totalDetailReads += 1;
+        }
+        if (fnName === 'memory_search_details') {
+          totalDetailSearches += 1;
+          const strictCount = Number(toolOut.meta?.strictCount ?? 0);
+          if (strictCount === 0) {
+            consecutiveZeroStrictSearches += 1;
+            if (consecutiveZeroStrictSearches >= 2 && !searchDisabled) {
+              searchDisabled = true;
+              toolOut = {
+                ...toolOut,
+                text: `${toolOut.text}\n[止损提示: 连续 2 次全库冷箱搜索精确全词命中均为 0，已禁用 memory_search_details；请勿继续盲搜，请直接用 memory_read_detail(detailId, match/offset) 核验最相关页面或直接给出最终 \\boxed{} 答案。]`,
+              };
+            }
+          } else {
+            consecutiveZeroStrictSearches = 0;
+          }
+          if (!searchDisabled && totalDetailSearches >= 3 && totalDetailReads === 0) {
+            searchDisabled = true;
+            toolOut = {
+              ...toolOut,
+              text: `${toolOut.text}\n[止损提示: 已连续调用 ${totalDetailSearches} 次全库搜索但尚未打开任何冷箱原文，已禁用 memory_search_details；请立即对上方已返回的候选 detailId 调用 memory_read_detail(detailId, match/offset) 核验并作答。]`,
+            };
+          }
+        }
       }
       verifyCalls.push({
         round: round + 1,
@@ -449,6 +563,7 @@ async function runReaderWithOptionalVerify({
         offset: parsedSummary.offset ?? null,
         ok: Boolean(toolOut.ok),
         totalMatches: toolOut.meta?.totalMatches ?? toolOut.meta?.count ?? null,
+        strictCount: toolOut.meta?.strictCount ?? null,
       });
       conv.push({
         role: 'tool',
@@ -473,14 +588,22 @@ async function runReaderWithOptionalVerify({
     model: readerModel,
     messages: conv,
     maxTokens,
-    reasoningEffort,
+    reasoningEffort: effortForTurn(verifyMaxRounds, true, totalToolCalls),
     enableThinking: readerEnableThinking,
     temperature: readerTemperature,
     topP: readerTopP,
     onRateLimit,
   });
   addUsage(finalRes.usage);
-  return { content: finalRes.content, usage: accUsage, verifyCalls, verifyDurationSec };
+  const recovered = await recoverIfEmpty(finalRes.content, conv);
+  return {
+    content: recovered.content,
+    usage: accUsage,
+    verifyCalls,
+    verifyDurationSec,
+    stopLossTriggered: searchDisabled,
+    emptyFallbackUsed: recovered.usedFallback,
+  };
 }
 
 function createSemaphore(initialLimit) {
@@ -546,10 +669,55 @@ function percentile(sorted, p) {
   return sorted[idx];
 }
 
-function writeDomainSummary(domainOutDir, domain, mode, records, manifest, indexStats) {
+function sumUsageList(records, field) {
+  return {
+    prompt_tokens: records.reduce((s, r) => s + Number(r[field]?.prompt_tokens || 0), 0),
+    prompt_cache_hit_tokens: records.reduce((s, r) => s + Number(r[field]?.prompt_cache_hit_tokens || 0), 0),
+    prompt_cache_miss_tokens: records.reduce((s, r) => s + Number(r[field]?.prompt_cache_miss_tokens || 0), 0),
+    completion_tokens: records.reduce((s, r) => s + Number(r[field]?.completion_tokens || 0), 0),
+    reasoning_tokens: records.reduce((s, r) => s + Number(r[field]?.reasoning_tokens || 0), 0),
+    total_tokens: records.reduce((s, r) => s + Number(r[field]?.total_tokens || 0), 0),
+    turns: records.reduce((s, r) => s + Number(r[field]?.turns || 0), 0),
+  };
+}
+
+function deepSeekCostRmb(u) {
+  const hit = Number(u?.prompt_cache_hit_tokens || 0);
+  const miss = Number(u?.prompt_cache_miss_tokens || Math.max(0, Number(u?.prompt_tokens || 0) - hit));
+  const comp = Number(u?.completion_tokens || 0);
+  return (hit / 1e6) * 0.02 + (miss / 1e6) * 1.0 + (comp / 1e6) * 4.0;
+}
+
+function buildCostSummary(records) {
+  const readerTok = sumUsageList(records, 'usage');
+  const libTok = sumUsageList(records, 'librarian_usage');
+  const judgeTok = sumUsageList(records, 'judge_usage');
+  const reader = deepSeekCostRmb(readerTok);
+  const librarian = deepSeekCostRmb(libTok);
+  const judge = deepSeekCostRmb(judgeTok);
+  const total = reader + librarian + judge;
+  return {
+    tokens: readerTok,
+    librarian_tokens: libTok,
+    judge_tokens: judgeTok,
+    cost_rmb: {
+      pricing_basis: 'deepseek-flash-rmb',
+      reader: Number(reader.toFixed(4)),
+      librarian: Number(librarian.toFixed(4)),
+      judge: Number(judge.toFixed(4)),
+      total: Number(total.toFixed(4)),
+      per_question: records.length ? Number((total / records.length).toFixed(5)) : 0,
+    },
+  };
+}
+
+function writeDomainSummary(domainOutDir, tier, domain, mode, records, manifest, indexStats) {
   const agg = aggregateMetrics(records);
   const qDurs = records.map((r) => Number(r.memory_query_duration_seconds || 0)).sort((a, b) => a - b);
+  const vDurs = records.map((r) => Number(r.reader_verify_duration_seconds || 0)).sort((a, b) => a - b);
   const avgQuerySec = qDurs.length ? qDurs.reduce((a, b) => a + b, 0) / qDurs.length : 0;
+  const avgVerifySec = vDurs.length ? vDurs.reduce((a, b) => a + b, 0) / vDurs.length : 0;
+  agg.tier = tier;
   agg.domain = domain;
   agg.mode = mode;
   agg.memory_query = {
@@ -558,15 +726,14 @@ function writeDomainSummary(domainOutDir, domain, mode, records, manifest, index
     p95_seconds: percentile(qDurs, 0.95),
     max_seconds: qDurs.length ? qDurs[qDurs.length - 1] : null,
     total_seconds: qDurs.reduce((a, b) => a + b, 0),
+    avg_verify_seconds: avgVerifySec,
+    avg_total_tool_seconds: avgQuerySec + avgVerifySec,
   };
-  agg.tokens = {
-    prompt_tokens: records.reduce((s, r) => s + Number(r.usage?.prompt_tokens || 0), 0),
-    prompt_cache_hit_tokens: records.reduce((s, r) => s + Number(r.usage?.prompt_cache_hit_tokens || 0), 0),
-    prompt_cache_miss_tokens: records.reduce((s, r) => s + Number(r.usage?.prompt_cache_miss_tokens || 0), 0),
-    completion_tokens: records.reduce((s, r) => s + Number(r.usage?.completion_tokens || 0), 0),
-    reasoning_tokens: records.reduce((s, r) => s + Number(r.usage?.reasoning_tokens || 0), 0),
-    total_tokens: records.reduce((s, r) => s + Number(r.usage?.total_tokens || 0), 0),
-  };
+  const costInfo = buildCostSummary(records);
+  agg.tokens = costInfo.tokens;
+  agg.librarian_tokens = costInfo.librarian_tokens;
+  agg.judge_tokens = costInfo.judge_tokens;
+  agg.cost_rmb = costInfo.cost_rmb;
   agg.recall_stats = {
     used_agentic_count: records.filter((r) => r.used_agentic).length,
     detail_search_count: records.filter((r) => (r.detail_searches || 0) > 0).length,
@@ -574,6 +741,8 @@ function writeDomainSummary(domainOutDir, domain, mode, records, manifest, index
     detail_read_count: records.filter((r) => (r.detail_reads || 0) > 0).length,
     verify_question_count: records.filter((r) => (r.verify_call_count || 0) > 0).length,
     total_verify_calls: records.reduce((s, r) => s + Number(r.verify_call_count || 0), 0),
+    stop_loss_count: records.filter((r) => r.stop_loss_triggered).length,
+    empty_fallback_count: records.filter((r) => r.empty_fallback_used).length,
     empty_recall_count: records.filter((r) => !r.memory_context_chars).length,
     avg_memory_chars: records.length
       ? Math.round(records.reduce((s, r) => s + Number(r.memory_context_chars || 0), 0) / records.length)
@@ -620,13 +789,18 @@ async function runSingleDomain(opts) {
     || process.env.LME_V2_JUDGE_API_KEY
     || runtimeCfg.apiKey
   );
-  const { questions, sharedHaystackIds } = loadQuestionsAndHaystack(
+  const { questions, unionHaystackIds, haystackMap } = loadQuestionsAndHaystack(
     opts.dataRoot,
+    opts.tier,
     domain,
     opts.includeImages,
     opts.limit,
     opts.ids,
   );
+  if (!opts.dryRun && !opts.ingestOnly && questions.length === 0) {
+    console.log(`[lme-v2][${opts.tier}][${domain}] No matching questions selected, skipping.`);
+    return;
+  }
   const domainCacheDir = path.join(opts.cacheRoot, domain);
   const domainOutDir = path.join(opts.outputDir, domain);
   const trajectoriesPath = path.join(opts.dataRoot, 'trajectories.jsonl');
@@ -644,6 +818,7 @@ async function runSingleDomain(opts) {
       JSON.stringify(
         {
           dryRun: true,
+          tier: opts.tier,
           domain,
           mode: opts.mode,
           questionsSelected: questions.length,
@@ -651,7 +826,8 @@ async function runSingleDomain(opts) {
           llmJudged: llmJudgeCount,
           withImages: imgCount,
           byType,
-          sharedHaystackTrajectories: sharedHaystackIds.length,
+          sharedHaystackTrajectories: unionHaystackIds.length,
+          perQuestionHaystackSampleLen: questions.length ? (haystackMap[questions[0].id] || []).length : 0,
           trajectoriesFileExists: fs.existsSync(trajectoriesPath),
           cacheDir: domainCacheDir,
           cacheAlreadyBuilt: fs.existsSync(path.join(domainCacheDir, 'manifest.json')),
@@ -679,15 +855,48 @@ async function runSingleDomain(opts) {
   }
 
   fs.mkdirSync(domainOutDir, { recursive: true });
-  console.log(`[lme-v2][${domain}] Ensuring L2+L3 memory DB (${sharedHaystackIds.length} trajectories)...`);
+  const librarianUsageMap = new Map();
+  const recordLibrarianUsage = (rec) => {
+    if (!rec || rec.source !== 'recall' || !rec.sessionId || !rec.usage) return;
+    const raw = rec.usage;
+    const pt = Number(raw.prompt_tokens || 0);
+    const hit = Number(raw.prompt_cache_hit_tokens ?? raw.prompt_tokens_details?.cached_tokens ?? 0);
+    const miss = Number(raw.prompt_cache_miss_tokens ?? Math.max(0, pt - hit));
+    const ct = Number(raw.completion_tokens || 0);
+    const rt = Number(raw.completion_tokens_details?.reasoning_tokens || 0);
+    const tt = Number(raw.total_tokens || (pt + ct));
+    let acc = librarianUsageMap.get(rec.sessionId);
+    if (!acc) {
+      acc = {
+        prompt_tokens: 0,
+        prompt_cache_hit_tokens: 0,
+        prompt_cache_miss_tokens: 0,
+        completion_tokens: 0,
+        reasoning_tokens: 0,
+        total_tokens: 0,
+        turns: 0,
+      };
+      librarianUsageMap.set(rec.sessionId, acc);
+    }
+    acc.prompt_tokens += pt;
+    acc.prompt_cache_hit_tokens += hit;
+    acc.prompt_cache_miss_tokens += miss;
+    acc.completion_tokens += ct;
+    acc.reasoning_tokens += rt;
+    acc.total_tokens += tt;
+    acc.turns += 1;
+  };
+
+  console.log(`[lme-v2][${opts.tier}][${domain}] Ensuring L2+L3 memory DB (${unionHaystackIds.length} trajectories)...`);
   const { mem, manifest, embedResult, rebuilt } = await ensureDomainMemory({
     domain,
     trajectoriesPath,
-    haystackIds: sharedHaystackIds,
+    haystackIds: unionHaystackIds,
     cacheDir: domainCacheDir,
     runtimeConfig: runtimeCfg,
     skipEmbed: opts.skipEmbed,
     forceRebuild: opts.forceRebuild,
+    onUsage: recordLibrarianUsage,
   });
   const indexStats = getSearchIndexStatus();
   console.log(
@@ -718,7 +927,6 @@ async function runSingleDomain(opts) {
 
   const recallSem = createSemaphore(opts.recallConcurrency);
   const qaSem = createSemaphore(opts.concurrency);
-  const allowedSessionIds = new Set(sharedHaystackIds);
   const systemPrompt = opts.readerVerify
     ? `${DOMAIN_SYSTEM_PROMPTS[domain]}${READER_VERIFY_SYSTEM_ADDENDUM}`
     : DOMAIN_SYSTEM_PROMPTS[domain];
@@ -737,6 +945,8 @@ async function runSingleDomain(opts) {
       }
 
       const evalSessionId = `__lme_v2_eval_${q.id}__`;
+      const allowedSessionIds = new Set(haystackMap[q.id] || unionHaystackIds);
+      librarianUsageMap.delete(evalSessionId);
 
       try {
         // 1. Recall from mvp-3 memory engine
@@ -794,7 +1004,14 @@ async function runSingleDomain(opts) {
 
         // 3. Reader LLM (+ optional read-only verify loop) & Official Scorer
         const qaOut = await qaSem(async () => {
-          const { content, usage, verifyCalls, verifyDurationSec } = await runReaderWithOptionalVerify({
+          const {
+            content,
+            usage,
+            verifyCalls,
+            verifyDurationSec,
+            stopLossTriggered,
+            emptyFallbackUsed,
+          } = await runReaderWithOptionalVerify({
             readerBaseUrl,
             readerApiKey,
             readerModel,
@@ -809,6 +1026,15 @@ async function runSingleDomain(opts) {
             verifyScope: { excludeSessionId: evalSessionId, allowedSessionIds },
             onRateLimit: () => qaSem.onRateLimit(),
           });
+          const judgeUsage = {
+            prompt_tokens: 0,
+            prompt_cache_hit_tokens: 0,
+            prompt_cache_miss_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 0,
+            turns: 0,
+          };
           const scored = await scorePrediction({
             evalFunction: q.eval_function,
             questionText: q.question,
@@ -826,17 +1052,45 @@ async function runSingleDomain(opts) {
                   temperature: 0,
                   onRateLimit: () => qaSem.onRateLimit(),
                 });
+                judgeUsage.prompt_tokens += Number(jr.usage?.prompt_tokens || 0);
+                judgeUsage.prompt_cache_hit_tokens += Number(jr.usage?.prompt_cache_hit_tokens || 0);
+                judgeUsage.prompt_cache_miss_tokens += Number(jr.usage?.prompt_cache_miss_tokens || 0);
+                judgeUsage.completion_tokens += Number(jr.usage?.completion_tokens || 0);
+                judgeUsage.reasoning_tokens += Number(jr.usage?.reasoning_tokens || 0);
+                judgeUsage.total_tokens += Number(jr.usage?.total_tokens || 0);
+                judgeUsage.turns += 1;
                 if (jr.content && jr.content.trim()) return jr.content;
                 await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
               }
               return '{"label": 0, "reason": "judge_empty_after_retry"}';
             },
           });
-          return { content, usage, verifyCalls, verifyDurationSec, scored };
+          return {
+            content,
+            usage,
+            judgeUsage,
+            verifyCalls,
+            verifyDurationSec,
+            stopLossTriggered,
+            emptyFallbackUsed,
+            scored,
+          };
         });
+
+        const librarianUsage = librarianUsageMap.get(evalSessionId) || {
+          prompt_tokens: 0,
+          prompt_cache_hit_tokens: 0,
+          prompt_cache_miss_tokens: 0,
+          completion_tokens: 0,
+          reasoning_tokens: 0,
+          total_tokens: 0,
+          turns: 0,
+        };
+        librarianUsageMap.delete(evalSessionId);
 
         const record = {
           index: idx,
+          tier: opts.tier,
           domain,
           environment: q.environment,
           question_id: q.id,
@@ -845,6 +1099,7 @@ async function runSingleDomain(opts) {
           is_abstention_problem: evalName(q.eval_function) === 'llm_abstention_checker',
           eval_function: q.eval_function,
           question_image: q.image || null,
+          haystack_size: allowedSessionIds.size,
           used_agentic: Boolean(recallRes.r.usedAgentic),
           detail_searches: detailSearches,
           detail_reads: detailReads,
@@ -855,6 +1110,8 @@ async function runSingleDomain(opts) {
           verify_calls: qaOut.verifyCalls,
           verify_call_count: qaOut.verifyCalls.length,
           reader_verify_duration_seconds: qaOut.verifyDurationSec,
+          stop_loss_triggered: Boolean(qaOut.stopLossTriggered),
+          empty_fallback_used: Boolean(qaOut.emptyFallbackUsed),
           answer_gold: q.answer,
           response_raw: qaOut.content,
           response_parsed_boxed: qaOut.scored.parsedBoxed,
@@ -863,6 +1120,8 @@ async function runSingleDomain(opts) {
           score_bool: qaOut.scored.scoreBool,
           judge_reason: qaOut.scored.judgeReason,
           usage: qaOut.usage,
+          librarian_usage: librarianUsage,
+          judge_usage: qaOut.judgeUsage,
         };
         records[idx] = record;
         fs.appendFileSync(perQPath, `${JSON.stringify(record)}\n`);
@@ -881,9 +1140,9 @@ async function runSingleDomain(opts) {
   );
 
   const completedRecords = records.filter(Boolean);
-  const agg = writeDomainSummary(domainOutDir, domain, opts.mode, completedRecords, manifest, indexStats);
+  const agg = writeDomainSummary(domainOutDir, opts.tier, domain, opts.mode, completedRecords, manifest, indexStats);
   console.log(
-    `[lme-v2][${domain}] DONE (${completedRecords.length}/${questions.length}): overall=${(agg.overall.overall_full_set * 100).toFixed(2)}% | non-abs=${(agg.overall.overall_non_abstention_only * 100).toFixed(2)}% | abs=${(agg.overall.overall_abstention_only * 100).toFixed(2)}% | avgQuery=${agg.memory_query.avg_seconds.toFixed(2)}s`,
+    `[lme-v2][${opts.tier}][${domain}] DONE (${completedRecords.length}/${questions.length}): overall=${(agg.overall.overall_full_set * 100).toFixed(2)}% | non-abs=${(agg.overall.overall_non_abstention_only * 100).toFixed(2)}% | abs=${(agg.overall.overall_abstention_only * 100).toFixed(2)}% | avgQuery=${agg.memory_query.avg_seconds.toFixed(2)}s | avgVerify=${agg.memory_query.avg_verify_seconds.toFixed(2)}s | cost=RMB ${agg.cost_rmb.total.toFixed(2)} (R:${agg.cost_rmb.reader.toFixed(2)} L:${agg.cost_rmb.librarian.toFixed(2)} J:${agg.cost_rmb.judge.toFixed(2)})`,
   );
   mem.close();
   if (failedIds.length > 0) {
@@ -924,32 +1183,41 @@ function runAllDomains(opts, rawArgv) {
   if (!allRecords.length) return;
   const combined = aggregateMetrics(allRecords);
   const durs = allRecords.map((r) => Number(r.memory_query_duration_seconds || 0)).sort((a, b) => a - b);
+  const vDurs = allRecords.map((r) => Number(r.reader_verify_duration_seconds || 0)).sort((a, b) => a - b);
   const avgLatency = Math.max(0.01, durs.reduce((a, b) => a + b, 0) / durs.length);
+  const avgVerify = vDurs.reduce((a, b) => a + b, 0) / vDurs.length;
   const accPct = Number((combined.overall.overall_full_set * 100).toFixed(2));
-  const lafsSummary = computeLafsSummary('small', [
+  const lafsSummary = computeLafsSummary(opts.tier, [
     { name: `memory-manage mvp-3 (${opts.mode})`, acc: accPct, latency: Number(avgLatency.toFixed(2)) },
   ]);
+  const lafsTotalSummary = computeLafsSummary(opts.tier, [
+    { name: `memory-manage mvp-3 (${opts.mode}+verify)`, acc: accPct, latency: Number(Math.max(0.01, avgLatency + avgVerify).toFixed(2)) },
+  ]);
+  const costInfo = buildCostSummary(allRecords);
+  combined.tier = opts.tier;
   combined.memory_query = {
     avg_seconds: avgLatency,
     p50_seconds: percentile(durs, 0.5),
     p95_seconds: percentile(durs, 0.95),
+    avg_verify_seconds: avgVerify,
+    avg_total_tool_seconds: avgLatency + avgVerify,
   };
-  combined.tokens = {
-    prompt_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.prompt_tokens || 0), 0),
-    prompt_cache_hit_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.prompt_cache_hit_tokens || 0), 0),
-    prompt_cache_miss_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.prompt_cache_miss_tokens || 0), 0),
-    completion_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.completion_tokens || 0), 0),
-    reasoning_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.reasoning_tokens || 0), 0),
-    total_tokens: allRecords.reduce((s, r) => s + Number(r.usage?.total_tokens || 0), 0),
-  };
+  combined.tokens = costInfo.tokens;
+  combined.librarian_tokens = costInfo.librarian_tokens;
+  combined.judge_tokens = costInfo.judge_tokens;
+  combined.cost_rmb = costInfo.cost_rmb;
   combined.lafs = lafsSummary;
+  combined.lafs_including_verify = lafsTotalSummary;
   fs.writeFileSync(path.join(opts.outputDir, 'combined_metrics.json'), JSON.stringify(combined, null, 2));
-  console.log('\n=== COMBINED LME-V2-SMALL SUMMARY ===');
+  console.log(`\n=== COMBINED LME-V2-${opts.tier.toUpperCase()} SUMMARY ===`);
   console.log(
-    `Overall: ${accPct}% (${allRecords.filter((r) => r.score_bool).length}/${allRecords.length}) | Macro-7: ${(combined.overall.macro_7cat * 100).toFixed(2)}% | Avg Query Latency: ${avgLatency.toFixed(2)}s`,
+    `Overall: ${accPct}% (${allRecords.filter((r) => r.score_bool).length}/${allRecords.length}) | Macro-7: ${(combined.overall.macro_7cat * 100).toFixed(2)}% | Avg Query: ${avgLatency.toFixed(2)}s | Avg Verify: ${avgVerify.toFixed(2)}s`,
   );
   console.log(
-    `Official LAFS: ref=${lafsSummary.reference_lafs.toFixed(2)} -> sub=${lafsSummary.submission_lafs.toFixed(2)} (gain=${lafsSummary.lafs_gain >= 0 ? '+' : ''}${lafsSummary.lafs_gain.toFixed(2)})`,
+    `Official LAFS (${opts.tier}): recall-only ref=${lafsSummary.reference_lafs.toFixed(2)} -> sub=${lafsSummary.submission_lafs.toFixed(2)} (gain=${lafsSummary.lafs_gain >= 0 ? '+' : ''}${lafsSummary.lafs_gain.toFixed(2)}) | incl-verify gain=${lafsTotalSummary.lafs_gain >= 0 ? '+' : ''}${lafsTotalSummary.lafs_gain.toFixed(2)}`,
+  );
+  console.log(
+    `Exact Cost (DeepSeek RMB): total=¥${costInfo.cost_rmb.total.toFixed(2)} (¥${costInfo.cost_rmb.per_question.toFixed(4)}/q) | Reader=¥${costInfo.cost_rmb.reader.toFixed(2)} | Librarian=¥${costInfo.cost_rmb.librarian.toFixed(2)} | Judge=¥${costInfo.cost_rmb.judge.toFixed(2)}`,
   );
 }
 

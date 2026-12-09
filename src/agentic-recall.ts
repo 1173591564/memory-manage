@@ -19,16 +19,8 @@ import { getBlock, listBlockDetails, readBlockDetail, resolveNodeBlockId, search
 import { formatDateYmd, parseSearchQuery } from './tokenizer.js';
 import { recordUsage } from './host.js';
 import { buildProfileSourceGroundings, matchProfileFacts } from './user-profile.js';
+import { extractJsonObject, isDeepSeekModel, resolveEndpointUrl, SAFE_ID_RE, VALID_DETAIL_KINDS } from './utils.js';
 import type { BlockDetailKind, ChatNode, ProfileRecallItem, RecallItem, RecallTraceStep } from './types.js';
-
-const VALID_DETAIL_KINDS = new Set<BlockDetailKind>([
-  'web_search',
-  'tool_call',
-  'mcp_tool',
-  'attachment',
-  'surface',
-  'reasoning',
-]);
 
 const MAX_ROUNDS = 4;
 const MAX_TOOL_CALLS = 10;
@@ -137,7 +129,7 @@ const AGENT_TOOLS = [
   },
 ];
 
-const AGENT_SYSTEM_PROMPT = `你是 Workbot 的跨会话历史记忆「图书管理员」。你的唯一职责是在主模型作答前，通过调用 search_history、search_details、read_session 和 read_detail 工具定位并筛选出真正相关的历史会话与细节，把干净的一手原文交由主模型独立推理。
+const AGENT_SYSTEM_PROMPT = `你是跨会话历史记忆「图书管理员」。你的唯一职责是在主模型作答前，通过调用 search_history、search_details、read_session 和 read_detail 工具定位并筛选出真正相关的历史会话与细节，把干净的一手原文交由主模型独立推理。
 
 检索策略：
 1. 首轮可并发调用 2-3 次 search_history 或 search_details：
@@ -147,6 +139,7 @@ const AGENT_SYSTEM_PROMPT = `你是 Workbot 的跨会话历史记忆「图书管
    - 若涉及两跳事件（如「看医生前一天几点睡的」），第一轮先定位锚点事件拿到准确日期，第二轮再带日期窗查关联事件；
    - 若追问助手曾给出的表格、清单、排班或方案，请在 search_history 传 role="all" 或 "assistant"，并对命中的长会话调用 read_session 核对尾轮终版。
 2. 审阅返回的带日期片段与冷箱反查结果：若某候选会话可能藏有跨轮细节、长表格或修订版，用 read_session 精读确认；对 search_details 或 read_session 给出的目标 detailId，用 read_detail 按需打开（超长快照可用 offset 翻页或用 match 做 100% 全文关键词核验）；确认足够后立刻结束工具调用。
+   - **高效收口原则**：若首轮或第 2 轮已命中高相关会话或精确全词冷箱（精确全词命中 >= 1）并确认了核心线索，**立刻结束工具调用输出 JSON**，不要继续发散探索或重复搜索已命中的主题（下游主模型自带只读核验工具可按需补查）；若连续 2 次冷箱反查精确全词命中均为 0，不要继续盲搜冷箱，直接基于已有线索收口。
 3. **最终只输出单个合法 JSON 对象（严禁 Markdown 代码块围栏、严禁长篇散文总结、严禁自行算加减或下最终结论、严禁编造不存在的 sessionId/blockId/detailId — 程序只信任你返回的真实编号并直接从原件搬运）**：
    {"selected":[{"sessionId":"最相关会话的sessionId","blockIds":["可选命中blockId"],"detailIds":["可选相关detailId"],"focus":"可选：1-4个核心关键词便于定位原话"}],"noEvidence":false}
 4. 筛选准则：
@@ -430,26 +423,6 @@ function renderSessionEvidenceWithMeta(
   return { text: ordered.map((e) => e[1]).join('\n'), truncatedBlocks };
 }
 
-function extractJsonObject(text: string): Record<string, unknown> | null {
-  const raw = String(text || '').trim();
-  if (!raw) return null;
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : raw;
-  try {
-    const p = JSON.parse(candidate);
-    if (p && typeof p === 'object' && !Array.isArray(p)) return p as Record<string, unknown>;
-  } catch { /* try brace slice */ }
-  const a = candidate.indexOf('{');
-  const b = candidate.lastIndexOf('}');
-  if (a >= 0 && b > a) {
-    try {
-      const p = JSON.parse(candidate.slice(a, b + 1));
-      if (p && typeof p === 'object' && !Array.isArray(p)) return p as Record<string, unknown>;
-    } catch { /* ignore */ }
-  }
-  return null;
-}
-
 /** 解析图书管理员子代理的结构化筛选结果（支持 JSON 精准选集/拒答，并兼容非 JSON 兜底） */
 function parseAgentSelection(
   rawText: string,
@@ -526,12 +499,16 @@ function parseAgentSelection(
     let explicitDetailFieldProvided = Array.isArray(parsed.detailIds);
 
     const isValidDetailId = (did: string): boolean => {
-      if (!did || !/^[\w-]+$/.test(did)) return false;
+      if (!did || !SAFE_ID_RE.test(did)) return false;
       if (collectedDetails.has(did)) return true;
       try {
         const row = getDb().get('blockDetails', { id: did }) as Record<string, unknown> | null;
         if (!row || typeof row.sessionId !== 'string') return false;
-        return canUseSession(row.sessionId);
+        if (!canUseSession(row.sessionId)) return false;
+        if (row.sessionId === excludeSid) {
+          return typeof row.nodeId === 'string' && Boolean(allowCurrentNodes?.has(row.nodeId));
+        }
+        return true;
       } catch {
         return false;
       }
@@ -661,10 +638,13 @@ export async function runAgenticRecall(opts: {
   const timeoutMs = Math.max(2000, Math.min(35_000, opts.timeoutMs ?? TOTAL_TIMEOUT_MS));
   const todayYmd = formatDateYmd(opts.nowMs || Date.now());
   const excludeSid = opts.excludeSessionId || null;
-  const allowedSessions = opts.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
+  const allowedSessions = opts.allowedSessionIds ?? null;
   const allowCurrentNodes = opts.allowCurrentSessionNodeIds && opts.allowCurrentSessionNodeIds.size
     ? opts.allowCurrentSessionNodeIds
     : null;
+  if (allowedSessions && allowedSessions.size === 0 && !allowCurrentNodes) {
+    return { items: [], promptBlock: '', trace: [], summary: '', usedAgentic: false, noEvidence: true };
+  }
 
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
@@ -672,7 +652,7 @@ export async function runAgenticRecall(opts: {
   opts.signal?.addEventListener('abort', onAbort, { once: true });
   if (opts.signal?.aborted) ctl.abort();
 
-  const endpoint = `${String(cfg.baseUrl || 'https://api.deepseek.com').replace(/\/+$/, '')}/chat/completions`;
+  const endpoint = resolveEndpointUrl(String(cfg.baseUrl || 'https://api.deepseek.com'), 'chat/completions', /\/chat\/completions$/i);
   const model = agenticRecallModel();
 
   const messages: DsMessage[] = [
@@ -685,14 +665,21 @@ export async function runAgenticRecall(opts: {
   const collectedDetails = new Map<string, CollectedDetailEvidence>();
   let totalCalls = 0;
   let summary = '';
+  let focusedSessionHit = false;
+  let focusedDetailHit = false;
+  let consecutiveZeroStrictDetails = 0;
+  let successfulReadCount = 0;
+  let earlyExitTriggered = false;
 
   const callModel = async (withTools: boolean) => {
     const body: Record<string, unknown> = {
       model,
-      thinking: { type: 'disabled' },
       stream: false,
       messages,
     };
+    if (isDeepSeekModel(model)) {
+      body.thinking = { type: 'disabled' };
+    }
     if (withTools) {
       body.tools = AGENT_TOOLS;
       body.tool_choice = 'auto';
@@ -727,7 +714,13 @@ export async function runAgenticRecall(opts: {
 
   try {
     for (let round = 0; round <= maxRounds; round += 1) {
-      const allowTools = round < maxRounds && totalCalls < maxCalls;
+      const allowTools = !earlyExitTriggered && round < maxRounds && totalCalls < maxCalls;
+      if (earlyExitTriggered && !allowTools) {
+        messages.push({
+          role: 'user',
+          content: '检索证据已充分，工具已关闭。请立即仅输出最终筛选 JSON（{"selected":[...],"noEvidence":false}），禁止输出工具调用或散文。',
+        });
+      }
       const msg = await callModel(allowTools);
       if (!msg) break;
       messages.push({
@@ -742,6 +735,7 @@ export async function runAgenticRecall(opts: {
         break;
       }
 
+      let roundHadSearch = false;
       for (const tc of calls) {
         if (totalCalls >= maxCalls) {
           messages.push({
@@ -759,6 +753,7 @@ export async function runAgenticRecall(opts: {
         } catch { /* ignore bad args */ }
 
         if (tc.function?.name === 'search_history') {
+          roundHadSearch = true;
           const subQ = String(args.query || q).trim().slice(0, 160);
           const df = /^\d{4}-\d{2}-\d{2}$/.test(String(args.dateFrom || '')) ? String(args.dateFrom) : null;
           const dt = /^\d{4}-\d{2}-\d{2}$/.test(String(args.dateTo || '')) ? String(args.dateTo) : null;
@@ -899,6 +894,21 @@ export async function runAgenticRecall(opts: {
                 });
               }
             }
+          }
+
+          const finalTopHit = res.hits[0];
+          const secondSessHit = finalTopHit
+            ? res.hits.find((h) => h.sessionId !== finalTopHit.sessionId)
+            : undefined;
+          if (
+            finalTopHit
+            && (
+              (sessLines.length <= 2 && (finalTopHit.strictHit || finalTopHit.vecSim >= 0.60))
+              || (finalTopHit.strictHit && (!secondSessHit || finalTopHit.score >= secondSessHit.score * 1.35))
+              || (finalTopHit.vecSim >= 0.72 && (!secondSessHit || finalTopHit.vecSim - secondSessHit.vecSim >= 0.06))
+            )
+          ) {
+            focusedSessionHit = true;
           }
 
           const step: RecallTraceStep = {
@@ -1095,6 +1105,7 @@ export async function runAgenticRecall(opts: {
             sessionId: targetSid,
             hitCount,
           };
+          if (hitCount > 0) successfulReadCount += 1;
           trace.push(step);
           opts.onTrace?.(step);
 
@@ -1162,6 +1173,7 @@ export async function runAgenticRecall(opts: {
             detailId,
             hitCount: loaded ? 1 : 0,
           };
+          if (loaded) successfulReadCount += 1;
           trace.push(step);
           opts.onTrace?.(step);
           messages.push({
@@ -1170,6 +1182,7 @@ export async function runAgenticRecall(opts: {
             content: loaded ? loaded.text : '（外部细节快照不存在或不可访问）',
           });
         } else if (tc.function?.name === 'search_details') {
+          roundHadSearch = true;
           const subQ = String(args.query || q).trim().slice(0, 160);
           const kindRaw = typeof args.kind === 'string' ? args.kind.trim() : '';
           const kind = VALID_DETAIL_KINDS.has(kindRaw as BlockDetailKind) ? (kindRaw as BlockDetailKind) : null;
@@ -1234,6 +1247,12 @@ export async function runAgenticRecall(opts: {
 
           const strictCount = hits.filter((h) => h.matchMode === 'strict').length;
           const relaxedCount = hits.length - strictCount;
+          if (strictCount >= 1) {
+            if (strictCount <= 3) focusedDetailHit = true;
+            consecutiveZeroStrictDetails = 0;
+          } else {
+            consecutiveZeroStrictDetails += 1;
+          }
           const headerLine = hits.length
             ? strictCount === 0
               ? `[冷箱反查 query="${subQ}" | 精确全词命中: 0 条（全库无同时包含全部关键词的冷快照）；以下仅列最接近的 ${hits.length} 条部分词匹配]`
@@ -1249,16 +1268,33 @@ export async function runAgenticRecall(opts: {
           trace.push(step);
           opts.onTrace?.(step);
 
+          const zeroStrictHint = consecutiveZeroStrictDetails >= 2
+            ? '\n（提示：连续多次冷箱反查精确全词命中为 0，请勿继续重复搜冷箱，直接基于已有会话/片段或返回 noEvidence 结束检索。）'
+            : '';
           messages.push({
             role: 'tool',
             tool_call_id: tc.id,
             content: outLines.length
-              ? `${headerLine}\n${outLines.join('\n')}`
-              : '（冷箱全文关键词反查精确全词命中 0 条；可换更短核心实体词或改用 search_history）',
+              ? `${headerLine}\n${outLines.join('\n')}${zeroStrictHint}`
+              : `（冷箱全文关键词反查精确全词命中 0 条；可换更短核心实体词或改用 search_history）${zeroStrictHint}`,
           });
         } else {
           messages.push({ role: 'tool', tool_call_id: tc.id, content: '不支持的工具名称' });
         }
+      }
+
+      // 高置信早停（抗同质化大库干扰）：
+      //   仅当第 2 轮（round >= 1）起本轮为纯确认精读（!roundHadSearch）且已拿到至少 1 次精读，
+      //   并且前期锁定了窄范围精确冷箱（1-3 条）或拉开显著分差的 Top-1 会话时，才提前收口；
+      //   若候选池高度拥挤（如 500 条相似 ServiceNow 页面同时命中 7-8 条），保留第 3-4 轮继续深挖。
+      if (
+        opts.exposeEscapeHatch !== false
+        && round >= 1
+        && !roundHadSearch
+        && successfulReadCount >= 1
+        && (focusedDetailHit || focusedSessionHit)
+      ) {
+        earlyExitTriggered = true;
       }
     }
 
@@ -1490,6 +1526,7 @@ export async function orchestrateCrossSessionRecall(opts: {
   allowCurrentSessionNodeIds?: ReadonlySet<string> | null;
   allowedSessionIds?: ReadonlySet<string> | null;
   nowMs?: number;
+  maxRounds?: number;
   signal?: AbortSignal;
   onTrace?: (step: RecallTraceStep) => void;
   profileLimit?: number;
@@ -1544,6 +1581,7 @@ export async function orchestrateCrossSessionRecall(opts: {
           allowCurrentSessionNodeIds: opts.allowCurrentSessionNodeIds,
           allowedSessionIds: opts.allowedSessionIds,
           nowMs: opts.nowMs,
+          maxRounds: opts.maxRounds,
           exposeEscapeHatch: opts.exposeEscapeHatch,
           signal: opts.signal,
           onTrace: opts.onTrace,
@@ -1589,6 +1627,7 @@ export async function orchestrateCrossSessionRecall(opts: {
             allowCurrentSessionNodeIds: opts.allowCurrentSessionNodeIds,
             allowedSessionIds: opts.allowedSessionIds,
             nowMs: opts.nowMs,
+            maxRounds: opts.maxRounds,
             exposeEscapeHatch: opts.exposeEscapeHatch,
             signal: opts.signal,
             onTrace: opts.onTrace,

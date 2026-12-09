@@ -8,18 +8,8 @@
  *   - 严格白名单校验 ID 与数值边界，防止路径穿越或单次返回体膨胀。
  */
 import { listSessionBlockIndex, readBlockDetail, readBlockFull, searchBlockDetails } from './block-store.js';
+import { SAFE_ID_RE, VALID_DETAIL_KINDS } from './utils.js';
 import type { BlockDetailKind } from './types.js';
-
-const VALID_DETAIL_KINDS = new Set<BlockDetailKind>([
-  'web_search',
-  'tool_call',
-  'mcp_tool',
-  'attachment',
-  'surface',
-  'reasoning',
-]);
-
-const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export interface MemoryVerifyScope {
   excludeSessionId?: string | null;

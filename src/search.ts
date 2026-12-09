@@ -3,13 +3,13 @@
  *
  * 检索链路：
  *   1. 词法路（Lexical）：SQLite 走 C 级 `search_fts JOIN searchChunks(isActive=1)` 严格 AND / 宽松 OR，
- *      内置单会话粗排配额（≤ 4 块）防超长会话霸榜；Node 20 文件引擎走同构内存 Okapi BM25；
+ *      内置单会话粗排配额（≤ 3 块）防超长会话霸榜；文件引擎走同构内存 Okapi BM25；
  *   2. 向量/模糊路（Semantic / Fuzzy）：
  *      - 已配 Embedding 时：走 `vectorSlab` 常驻对称 Int8 连续内存池零 SQLite 读取扫描；
  *      - 零配置时：仅当精确词法路 0 命中时对最近 400 条活跃块做轻量字符二元组模糊补位，彻底消除全表扫描；
  *   3. 惰性回表 + RRF 融合：仅按最终候选 chunkId 做 `WHERE id IN (...)` 投影回表（不读 tokens / vec BLOB）；
  *   4. 可选 Cross-Encoder Reranker（侧栏搜索 + 跨会话 RAG 共用）：携带 `[标题 · 日期 · 章节]` 上下文
- *      按会话轮询多样化抽取最多 48 条候选逐条细读精排，8 秒超时或异常无缝降级回 RRF。
+ *      按会话轮询多样化抽取最多 48 条候选逐条细读精排，12 秒超时或异常无缝降级回 RRF。
  */
 import { getDb } from './host.js';
 import {
@@ -160,6 +160,7 @@ function runSqliteFts(
 ): Array<{ chunkId: string; sessionId: string; score: number; strict: boolean }> {
   const db = getDb();
   if (db.kind !== 'sqlite' || !db.queryRaw) return [];
+  if (allowedSessionIds != null && allowedSessionIds.size === 0) return [];
   const hits: Array<{ chunkId: string; sessionId: string; score: number; strict: boolean }> = [];
   const seen = new Set<string>();
   const perSession = new Map<string, number>();
@@ -175,7 +176,9 @@ function runSqliteFts(
     try {
       // 不在 FTS5 ORDER BY 内部 JOIN searchChunks：让 FTS5 先用内部倒排快取 Top N，
       // 再用一次 WHERE id IN (...) 批量核验 isActive / kind / role / sourceCreatedAt，避免大库宽 OR 触发全表随机回表
-      const rawLimit = Math.min(480, Math.max(240, limit * 3));
+      const rawLimit = (allowedSessionIds && allowedSessionIds.size > 0 && !allowedList)
+        ? Math.min(720, Math.max(420, limit * 5))
+        : Math.min(480, Math.max(240, limit * 3));
       const ftsConds = ['search_fts MATCH ?'];
       const ftsParams: unknown[] = [expr];
       if (excludeSessionId && !allowCurNodes) {
@@ -240,7 +243,7 @@ function runSqliteFts(
         if (excludeSessionId && sid === excludeSessionId) {
           if (!allowCurNodes || meta.kind !== 'message' || !meta.nodeId || !allowCurNodes.has(meta.nodeId)) continue;
         }
-        if (allowedSessionIds && allowedSessionIds.size > 0 && !allowedSessionIds.has(sid)) continue;
+        if (allowedSessionIds != null && !allowedSessionIds.has(sid)) continue;
         // 工作记忆每会话至多 1 块且密度最高，豁免普通消息块配额防止被同会话闲聊挤出粗排
         const isMemory = meta.kind === 'memory';
         const used = perSession.get(sid) || 0;
@@ -266,7 +269,7 @@ function runSqliteFts(
   return hits;
 }
 
-/** Node 20 File 引擎同构内存 Okapi BM25 通道（含单会话配额防霸榜） */
+/** 文件兜底引擎同构内存 Okapi BM25 通道（含单会话配额防霸榜） */
 function runMemoryBm25(
   chunks: StoredSearchChunk[],
   terms: string[],
@@ -343,6 +346,7 @@ function runBoundedFuzzyFallback(
   allowCurrentSessionNodeIds?: ReadonlySet<string> | null,
 ): Array<{ chunkId: string; sim: number }> {
   const db = getDb();
+  if (allowedSessionIds != null && allowedSessionIds.size === 0) return [];
   let sample: Array<{ id: string; title: string; content: string }> = [];
   const allowCurNodes = allowCurrentSessionNodeIds && allowCurrentSessionNodeIds.size
     ? allowCurrentSessionNodeIds
@@ -355,7 +359,8 @@ function runBoundedFuzzyFallback(
       conds.push('sessionId != ?');
       params.push(excludeSessionId);
     }
-    if (allowedSessionIds && allowedSessionIds.size > 0 && allowedSessionIds.size <= 200) {
+    const useSqlAllowList = Boolean(allowedSessionIds && allowedSessionIds.size > 0 && allowedSessionIds.size <= 200);
+    if (useSqlAllowList && allowedSessionIds) {
       const sList = [...allowedSessionIds];
       conds.push(`sessionId IN (${sList.map(() => '?').join(', ')})`);
       params.push(...sList);
@@ -365,12 +370,14 @@ function runBoundedFuzzyFallback(
       conds.push(`kind IN (${list.map(() => '?').join(', ')})`);
       params.push(...list);
     }
-    params.push(400);
+    const sampleCap = allowedSessionIds && allowedSessionIds.size > 200 ? 800 : 400;
+    params.push(sampleCap);
     const rawSample = db.queryRaw(
       `SELECT id, sessionId, kind, nodeId, title, content FROM searchChunks WHERE ${conds.join(' AND ')} ORDER BY rowid DESC LIMIT ?`,
       ...params,
     ) as Array<{ id: string; sessionId: string; kind: string; nodeId?: string | null; title: string; content: string }>;
     sample = rawSample.filter((r) => {
+      if (allowedSessionIds != null && !allowedSessionIds.has(r.sessionId)) return false;
       if (excludeSessionId && r.sessionId === excludeSessionId) {
         return Boolean(allowCurNodes && r.kind === 'message' && r.nodeId && allowCurNodes.has(String(r.nodeId)));
       }
@@ -511,7 +518,10 @@ export async function hybridSearchChunks(
 
   const parsed = parseSearchQuery(q);
   const db = getDb();
-  const allowedSessions = opts?.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
+  const allowedSessions = opts?.allowedSessionIds ?? null;
+  if (allowedSessions && allowedSessions.size === 0) {
+    return { hits: [], usedVector: false, usedRerank: false, rawTerms: parsed.rawTerms, contentTermCount: parsed.contentTermCount };
+  }
   const allowCurNodes = opts?.allowCurrentSessionNodeIds && opts.allowCurrentSessionNodeIds.size
     ? opts.allowCurrentSessionNodeIds
     : null;
@@ -520,7 +530,7 @@ export async function hybridSearchChunks(
   const dateFromTs = parseDateBoundTs(opts?.dateFrom, false);
   const dateToTs = parseDateBoundTs(opts?.dateTo, true);
 
-  // Node 20 File 引擎无 SQLite 索引，准备内存可见列表；SQLite 路径 0 全表加载！
+  // 文件兜底引擎无 SQLite 索引，准备内存可见列表；SQLite 路径 0 全表加载！
   let fileVisible: StoredSearchChunk[] | undefined;
   let fileChunkMap: Map<string, StoredSearchChunk> | undefined;
   if (db.kind !== 'sqlite') {
@@ -713,7 +723,7 @@ export async function hybridSearchChunks(
   merged.length = 0;
   merged.push(...dedupedByBlock);
 
-  // 4. 可选 Cross-Encoder Reranker 精排（侧栏搜索 + 跨会话 RAG 共用；8s 超时自动降级 RRF）
+  // 4. 可选 Cross-Encoder Reranker 精排（侧栏搜索 + 跨会话 RAG 共用；12s 超时自动降级 RRF）
   let usedRerank = false;
   if (opts?.useRerank !== false && rerankConfigured() && merged.length > 0) {
     const targetPool = Math.max(8, Math.min(64, opts?.rerankPoolSize ?? RERANK_POOL_SIZE));

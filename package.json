@@ -1,7 +1,7 @@
 {
   "name": "memory-manage",
   "version": "0.3.0",
-  "description": "Zero-runtime-dependency 4-tier long-term memory engine for LLM agents: Working Memory (L0) + Isolated User Profile (L1) + Deterministic Block(Q<->A) (L2) + External Cold Details (L3) + Hybrid FTS5/Int8 Vector/Reranker + Pure Librarian.",
+  "description": "Zero-runtime-dependency 4-tier long-term memory engine for LLM agents: Working Memory (L0) + Isolated User Profile (L1) + Deterministic Block(Q<->A) (L2) + Cold Details & Pure-FTS5 detail_fts (L3) + Hybrid FTS5/Int8 Vector/Reranker + Pure Librarian + Read-Only Verify Escape-Hatch.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -23,7 +23,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test tests/*.test.mjs"
+    "test": "npm run build && node --test tests/*.test.mjs benchmarks/lme-v2/*.test.mjs"
   },
   "engines": {
     "node": ">=22.0.0"

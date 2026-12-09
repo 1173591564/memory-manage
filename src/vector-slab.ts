@@ -33,6 +33,7 @@ interface SlabRawRow {
 const INITIAL_CAP = 256;
 
 class ResidentVectorSlab {
+  private dbRef: object | null = null;
   private modelKey = '';
   private loaded = false;
   private dim = 0;
@@ -76,6 +77,7 @@ class ResidentVectorSlab {
   }
 
   reset(): void {
+    this.dbRef = null;
     this.modelKey = '';
     this.loaded = false;
     this.dim = 0;
@@ -99,13 +101,15 @@ class ResidentVectorSlab {
       this.reset();
       return;
     }
-    if (this.loaded && this.modelKey === modelKey) return;
+    const db = getDb();
+    const ref = db as unknown as object;
+    if (this.loaded && this.modelKey === modelKey && this.dbRef === ref) return;
 
     this.reset();
+    this.dbRef = ref;
     this.modelKey = modelKey;
     this.loaded = true;
 
-    const db = getDb();
     let rows: SlabRawRow[] = [];
     if (db.kind === 'sqlite' && db.queryRaw) {
       rows = db.queryRaw(
@@ -203,7 +207,8 @@ class ResidentVectorSlab {
     scale: number;
   }): void {
     if (!rec.modelKey || !rec.i8.length) return;
-    if (!this.loaded || this.modelKey !== rec.modelKey) {
+    const ref = getDb() as unknown as object;
+    if (!this.loaded || this.modelKey !== rec.modelKey || this.dbRef !== ref) {
       this.ensureLoaded(rec.modelKey);
     }
     if (this.dim && rec.i8.length !== this.dim) return;
@@ -326,7 +331,8 @@ class ResidentVectorSlab {
     const roles = this.roles;
     const chunkIds = this.chunkIds;
     const exclude = opts.excludeSessionId || '';
-    const allowedSessions = opts.allowedSessionIds && opts.allowedSessionIds.size ? opts.allowedSessionIds : null;
+    const allowedSessions = opts.allowedSessionIds ?? null;
+    if (allowedSessions && allowedSessions.size === 0) return [];
     const allowCurrentNodes = opts.allowCurrentSessionNodeIds && opts.allowCurrentSessionNodeIds.size
       ? opts.allowCurrentSessionNodeIds
       : null;

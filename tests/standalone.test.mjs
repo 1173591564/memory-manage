@@ -26,6 +26,8 @@ import {
   indexDetailMetaSlice,
   listBlockDetails,
   listSessionBlockIndex,
+  matchProfileFacts,
+  normalizeUsage,
   openStandaloneMemory,
   orchestrateCrossSessionRecall,
   readBlockDetail,
@@ -466,6 +468,172 @@ test('standalone memory-manage: full 4-tier write, recall, export/import & priva
     );
     const ftsLeftS2 = mem.db.queryRaw('SELECT count(*) AS cnt FROM detail_fts WHERE session_id = ?', s2.id);
     assert.equal(ftsLeftS2[0]?.cnt, 0, 'deleteSession must leave zero orphan rows in detail_fts');
+  } finally {
+    mem.close();
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('multi-instance standalone isolation: sequential openStandaloneMemory hooks & zero cross-DB leakage', async () => {
+  const dir1 = await mkdtemp(path.join(os.tmpdir(), 'memory-manage-iso1-'));
+  const dir2 = await mkdtemp(path.join(os.tmpdir(), 'memory-manage-iso2-'));
+  let mem1 = null;
+  let mem2 = null;
+  try {
+    mem1 = openStandaloneMemory({ dataDir: dir1 });
+    const s1 = mem1.createSession({ title: 'Instance One' });
+    const u1 = mem1.addNode(s1.id, { parentId: null, role: 'user', content: 'Project OrionX7791 launch notes.' });
+    mem1.addNode(s1.id, { parentId: u1.id, role: 'assistant', content: 'Acknowledged OrionX7791.' });
+    const hit1 = await hybridSearchChunks('OrionX7791', { limit: 5 });
+    assert.equal(hit1.hits.length, 1);
+    mem1.close();
+    mem1 = null;
+
+    mem2 = openStandaloneMemory({ dataDir: dir2 });
+    const s2 = mem2.createSession({ title: 'Instance Two' });
+    const u2 = mem2.addNode(s2.id, { parentId: null, role: 'user', content: 'Catalog LyraQ8842 shipping manifest.' });
+    const a2a = mem2.addNode(s2.id, { parentId: u2.id, role: 'assistant', content: 'First answer LyraQ8842.' });
+    const a2b = mem2.addNode(s2.id, { parentId: u2.id, role: 'assistant', content: 'Second answer LyraQ8842.' });
+
+    // Write-through hooks must work on the second standalone host in the same process
+    const hit2 = await hybridSearchChunks('LyraQ8842', { limit: 5 });
+    assert.ok(hit2.hits.some((h) => h.sessionId === s2.id), 'Second standalone instance must index nodes via write-through');
+    const leak = await hybridSearchChunks('OrionX7791', { limit: 5 });
+    assert.equal(leak.hits.length, 0, 'Closed DB1 tokens must not leak into DB2');
+
+    // Branch switch hook must fire on the second instance
+    mem2.setLeaf(s2.id, a2a.id);
+    assert.equal(getBlock(a2a.id)?.isActive, true);
+    assert.equal(getBlock(a2b.id)?.isActive, false);
+
+    // Detail cleanup on deleteSession must fire on the second instance
+    const dm = saveBlockDetail({
+      sessionId: s2.id,
+      blockId: a2a.id,
+      nodeId: a2a.id,
+      kind: 'tool_call',
+      toolName: 'bash',
+      title: 'iso2 detail',
+      payload: { output: 'ISO2_DETAIL_SECRET' },
+    });
+    assert.equal(searchBlockDetails('ISO2_DETAIL_SECRET').length, 1);
+    const detDir = path.join(mem2.detailsDir, s2.id);
+    assert.ok(fs.existsSync(detDir));
+    mem2.deleteSession(s2.id);
+    assert.equal(fs.existsSync(detDir), false);
+    assert.equal(searchBlockDetails('ISO2_DETAIL_SECRET').length, 0);
+    assert.equal(readBlockDetail(dm.id), null);
+  } finally {
+    mem1?.close();
+    mem2?.close();
+    await rm(dir1, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    await rm(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('standalone SQLite: nested transaction poison rollback & boolean WHERE binding', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'memory-manage-tx-'));
+  const mem = openStandaloneMemory({ dataDir: tmpDir });
+  try {
+    const s = mem.createSession({ title: 'Tx & Bool Test' });
+    const u = mem.addNode(s.id, { parentId: null, role: 'user', content: 'Hello world' });
+    const a1 = mem.addNode(s.id, { parentId: u.id, role: 'assistant', content: 'Answer 1' });
+    const a2 = mem.addNode(s.id, { parentId: u.id, role: 'assistant', content: 'Answer 2' });
+    mem.setLeaf(s.id, a1.id);
+
+    // Boolean WHERE binding must work without node:sqlite TypeError
+    const activeBlocks = mem.db.all('blocks', { sessionId: s.id, isActive: true });
+    assert.equal(activeBlocks.length, 1);
+    assert.equal(activeBlocks[0].id, a1.id);
+    const inactiveBlocks = mem.db.all('blocks', { sessionId: s.id, isActive: false });
+    assert.equal(inactiveBlocks.length, 1);
+    assert.equal(inactiveBlocks[0].id, a2.id);
+
+    await upsertProfileFact({ category: 'constraint', fact: 'Pinned boolean test rule', pinned: true });
+    await upsertProfileFact({ category: 'preference', fact: 'Unpinned boolean test pref', pinned: false });
+    assert.equal(mem.db.all('userProfileFacts', { pinned: true }).length, 1);
+    assert.equal(mem.db.all('userProfileFacts', { pinned: false }).length, 1);
+
+    // Nested transaction poison semantics: swallowed inner error must still roll back outer tx
+    assert.throws(() => {
+      mem.db.transaction(() => {
+        mem.db.upsert('meta', { key: 'poison_probe', value: 'should_rollback' });
+        try {
+          mem.db.transaction(() => {
+            throw new Error('inner failure');
+          });
+        } catch {
+          // caller swallows inner failure
+        }
+      });
+    }, /failed nested transaction/);
+    assert.equal(mem.db.get('meta', { key: 'poison_probe' }), null, 'Outer transaction must have rolled back');
+  } finally {
+    mem.close();
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('fail-closed allowedSessionIds, >200 fuzzy isolation, single-line match windowing & normalizeUsage', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'memory-manage-scope-'));
+  const mem = openStandaloneMemory({ dataDir: tmpDir });
+  try {
+    const s = mem.createSession({ title: 'Sensitive Session' });
+    const u = mem.addNode(s.id, { parentId: null, role: 'user', content: 'Secret project codename HYPERION_ZEPHYR_88.' });
+    const a = mem.addNode(s.id, { parentId: u.id, role: 'assistant', content: 'Noted HYPERION_ZEPHYR_88.' });
+    const singleLineBig = `${'A'.repeat(15_000)} NEEDLE_AT_OFFSET_15K ${'B'.repeat(5_000)}`;
+    const dm = saveBlockDetail({
+      sessionId: s.id,
+      blockId: a.id,
+      nodeId: a.id,
+      kind: 'tool_call',
+      toolName: 'dump',
+      title: 'minified single line payload',
+      payload: { output: singleLineBig },
+    });
+    await upsertProfileFact({
+      category: 'project',
+      fact: 'Working on HYPERION_ZEPHYR_88',
+      sourceSessionId: s.id,
+      sourceBlockId: a.id,
+      pinned: false,
+    });
+
+    // Empty allowedSessionIds must fail closed (deny all, never fail open)
+    const emptyScope = new Set();
+    assert.equal((await hybridSearchChunks('HYPERION_ZEPHYR_88', { allowedSessionIds: emptyScope })).hits.length, 0);
+    assert.equal(searchBlockDetails('NEEDLE_AT_OFFSET_15K', { allowedSessionIds: emptyScope }).length, 0);
+    assert.equal(readBlockFull(a.id, { allowedSessionIds: emptyScope }), null);
+    assert.equal(readBlockDetail(dm.id, { allowedSessionIds: emptyScope }), null);
+    assert.equal(listSessionBlockIndex(s.id, { allowedSessionIds: emptyScope }).length, 0);
+    assert.equal(executeMemoryVerifyTool('memory_read_block', { blockId: a.id }, { allowedSessionIds: emptyScope }).ok, false);
+    const profEmpty = await matchProfileFacts('HYPERION_ZEPHYR_88', { allowedSessionIds: emptyScope, includePinned: false });
+    assert.equal(profEmpty.items.length, 0);
+
+    // >200-session allowedSessionIds excluding `s.id` must NOT leak `s` via zero-config fuzzy fallback
+    const bigUnrelatedScope = new Set(Array.from({ length: 250 }, (_, i) => `other-session-${i}`));
+    const fuzzyRes = await hybridSearchChunks('HYPERION_ZEPHY_88', { allowedSessionIds: bigUnrelatedScope });
+    assert.equal(fuzzyRes.hits.length, 0, 'Zero-config fuzzy fallback must enforce allowedSessionIds when size > 200');
+
+    // Single-line 20K payload match must center around offset 15K instead of truncating it away
+    const matched = readBlockDetail(dm.id, { match: 'NEEDLE_AT_OFFSET_15K' });
+    assert.ok(matched && matched.verifiedFull === true && matched.totalMatches === 1);
+    assert.match(matched.text, /NEEDLE_AT_OFFSET_15K/, 'Oversized single-line match must include centered match substring');
+
+    // normalizeUsage preserves prompt_cache_hit_tokens, prompt_cache_miss_tokens & reasoning_tokens
+    const uNorm = normalizeUsage({
+      prompt_tokens: 1000,
+      completion_tokens: 200,
+      prompt_cache_hit_tokens: 600,
+      completion_tokens_details: { reasoning_tokens: 150 },
+    });
+    assert.ok(uNorm);
+    assert.equal(uNorm.prompt_tokens, 1000);
+    assert.equal(uNorm.completion_tokens, 200);
+    assert.equal(uNorm.total_tokens, 1200);
+    assert.equal(uNorm.prompt_cache_hit_tokens, 600);
+    assert.equal(uNorm.prompt_cache_miss_tokens, 400);
+    assert.equal(uNorm.reasoning_tokens, 150);
   } finally {
     mem.close();
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

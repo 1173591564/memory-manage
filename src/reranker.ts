@@ -6,10 +6,11 @@
  *   - 标准 `/rerank` 接口（兼容硅基流动 BAAI/bge-reranker-v2-m3、Jina、Cohere、Xinference、vLLM）；
  *   - 同源密钥自动复用：当 `rerankBaseUrl` 与 `embeddingBaseUrl` 同 origin 且 `rerankApiKey` 留空时，
  *     自动复用 `embeddingApiKey`，免重复填写；
- *   - 8 秒超时 + 全异常降级（fail-open 返回 null），永不阻断搜索或聊天主链路。
+ *   - 12 秒超时 + 全异常降级（fail-open 返回 null），永不阻断搜索或聊天主链路。
  */
 import { getConfig, sameOriginUrl } from './host.js';
 import { errorMessage, isAbortError } from './errors.js';
+import { isLocalUrl, resolveEndpointUrl } from './utils.js';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 
@@ -18,10 +19,6 @@ export interface RerankConfig {
   apiKey: string;
   model: string;
   keyReused?: boolean;
-}
-
-function isLocalUrl(url: string): boolean {
-  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal)(:\d+)?(\/|$)/i.test(url);
 }
 
 /** 解析生效的 Reranker 配置（支持同源留空自动复用 Embedding Key） */
@@ -45,12 +42,6 @@ export function rerankConfigured(override?: Partial<RerankConfig>): boolean {
   const c = getRerankConfig(override);
   if (!c.baseUrl || !c.model) return false;
   return !!c.apiKey || isLocalUrl(c.baseUrl);
-}
-
-function resolveRerankEndpoint(baseUrl: string): string {
-  const clean = baseUrl.replace(/\/+$/, '');
-  if (/\/reranks?$/i.test(clean)) return clean;
-  return `${clean}/rerank`;
 }
 
 export interface RerankResultItem {
@@ -86,7 +77,7 @@ async function callRerankRaw(
       top_n: Math.min(documents.length, Math.max(1, opts?.topN || documents.length)),
       return_documents: false,
     };
-    const endpoint = resolveRerankEndpoint(c.baseUrl);
+    const endpoint = resolveEndpointUrl(c.baseUrl, 'rerank', /\/reranks?$/i);
     const bodyText = JSON.stringify(body);
     const deadline = Date.now() + timeoutMs;
 
@@ -137,6 +128,9 @@ async function callRerankRaw(
     return { items, model: c.model, keyReused: !!c.keyReused };
   } catch (err) {
     if (isAbortError(err)) {
+      if (opts?.signal?.aborted) {
+        throw Object.assign(new Error('Reranker 请求已取消'), { status: 499, isUserError: true });
+      }
       throw Object.assign(new Error('Reranker 请求超时'), { status: 504, isUserError: true });
     }
     if ((err as { isUserError?: boolean })?.isUserError) throw err;
@@ -171,7 +165,7 @@ export async function testRerankConnection(override?: Partial<RerankConfig>) {
   const res = await callRerankRaw(
     'SQLite FTS5 与向量混合检索',
     [
-      'Workbot 使用 SQLite FTS5 全文检索叠加对称 Int8 向量池与 RRF 融合排序。',
+      'memory-manage 使用 SQLite FTS5 全文检索叠加对称 Int8 向量池与 RRF 融合排序。',
       '今天中午去公司楼下吃了一碗红烧牛肉面。',
     ],
     { config: override, topN: 2, timeoutMs: 12_000 },

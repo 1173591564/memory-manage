@@ -15,6 +15,7 @@ import { inTx } from './host.js';
 import { bumpHermesFloor, getSession, pathOf, updateSession } from './host.js';
 import { computeSessionContextBudget, normalizeUsage } from './host.js';
 import { recordUsage } from './host.js';
+import { extractJsonObject, isDeepSeekModel, resolveEndpointUrl } from './utils.js';
 import {
   activeCheckpointForPath,
   emptyWorkingMemory,
@@ -32,7 +33,7 @@ function compactModel(): string {
   return (process.env.COMPACT_MODEL || 'deepseek-flash').trim() || 'deepseek-flash';
 }
 
-const COMPACT_SYSTEM_PROMPT = `你是 Workbot 的对话工作记忆提炼引擎。你的职责是将较早的对话记录与已有工作记忆增量合并为高密度的结构化 JSON，确保后续对话在大幅减少 Token 的同时，绝不丢失关键目标、硬性约束、已核实数据与已排除选项。
+const COMPACT_SYSTEM_PROMPT = `你是对话工作记忆提炼引擎。你的职责是将较早的对话记录与已有工作记忆增量合并为高密度的结构化 JSON，确保后续对话在大幅减少 Token 的同时，绝不丢失关键目标、硬性约束、已核实数据与已排除选项。
 
 请严格输出单个合法 JSON 对象（不要输出 Markdown 围栏或多余解释），字段 schema 如下：
 {
@@ -70,26 +71,6 @@ function serializeNodesForCompact(nodes: ChatNode[], maxChars = 40_000): string 
     total += line.length;
   }
   return parts.join('\n\n');
-}
-
-function extractJsonObject(text: string): Record<string, unknown> | null {
-  const raw = String(text || '').trim();
-  if (!raw) return null;
-  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : raw;
-  try {
-    const parsed = JSON.parse(candidate);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-  } catch { /* try brace slice */ }
-  const first = candidate.indexOf('{');
-  const last = candidate.lastIndexOf('}');
-  if (first >= 0 && last > first) {
-    try {
-      const parsed = JSON.parse(candidate.slice(first, last + 1));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
-    } catch { /* ignore */ }
-  }
-  return null;
 }
 
 /** 仅在 LLM 返回格式损坏或无可用结果时兜底，确保手动/自动压缩永不把已有记忆抹空 */
@@ -207,24 +188,26 @@ export async function compactSessionMemory(opts: {
   let usedFallback = false;
 
   try {
-    const res = await fetch(`${baseUrl}/chat/completions`, {
+    const endpoint = resolveEndpointUrl(baseUrl, 'chat/completions', /\/chat\/completions$/i);
+    const reqBody: Record<string, unknown> = {
+      model,
+      stream: false,
+      temperature: 0.1,
+      max_tokens: 1800,
+      messages: [
+        { role: 'system', content: COMPACT_SYSTEM_PROMPT },
+        { role: 'user', content: userParts.join('\n\n') },
+      ],
+    };
+    if (isDeepSeekModel(model)) reqBody.thinking = { type: 'disabled' };
+    const res = await fetch(endpoint, {
       method: 'POST',
       signal: ctl.signal,
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify({
-        model,
-        stream: false,
-        thinking: { type: 'disabled' },
-        temperature: 0.1,
-        max_tokens: 1800,
-        messages: [
-          { role: 'system', content: COMPACT_SYSTEM_PROMPT },
-          { role: 'user', content: userParts.join('\n\n') },
-        ],
-      }),
+      body: JSON.stringify(reqBody),
     });
     if (!res.ok) {
       const raw = await res.text().catch(() => '');

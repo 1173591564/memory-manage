@@ -7,8 +7,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { configureMemoryHost, type MemoryDb, type MemoryRuntimeConfig, type Where } from './host.js';
-import { initSearchIndex } from './search-index.js';
+import { configureMemoryHost, type MemoryDb, type MemoryHost, type MemoryRuntimeConfig, type Where } from './host.js';
+import { cancelScheduledVectorBackfill, initSearchIndex } from './search-index.js';
+import { clearProfileExtractionTimers } from './user-profile.js';
+import { vectorSlab } from './vector-slab.js';
 import type { ChatNode, SessionChangeEvent, SessionTree } from './types.js';
 
 interface TableDef {
@@ -133,8 +135,12 @@ function openStandaloneSqlite(dbFile: string): MemoryDb {
   raw.exec('CREATE INDEX IF NOT EXISTS searchChunks_sessionId ON searchChunks (sessionId)');
   raw.exec('CREATE INDEX IF NOT EXISTS searchChunks_nodeId ON searchChunks (nodeId)');
   raw.exec('CREATE INDEX IF NOT EXISTS searchChunks_blockId ON searchChunks (blockId)');
+  raw.exec('CREATE INDEX IF NOT EXISTS searchChunks_vecModel ON searchChunks (vecModel)');
   raw.exec('CREATE INDEX IF NOT EXISTS blocks_sessionId ON blocks (sessionId)');
   raw.exec('CREATE INDEX IF NOT EXISTS blockDetails_blockId ON blockDetails (blockId)');
+  raw.exec('CREATE INDEX IF NOT EXISTS blockDetails_sessionId ON blockDetails (sessionId)');
+  raw.exec('CREATE INDEX IF NOT EXISTS nodes_sessionId ON nodes (sessionId)');
+  raw.exec('CREATE INDEX IF NOT EXISTS memoryCheckpoints_sessionId ON memoryCheckpoints (sessionId)');
   raw.exec(
     "CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(chunk_id UNINDEXED, session_id UNINDEXED, title_tok, content_tok, tokenize='unicode61 remove_diacritics 2')",
   );
@@ -143,6 +149,7 @@ function openStandaloneSqlite(dbFile: string): MemoryDb {
   );
 
   let txDepth = 0;
+  let txPoisoned = false;
   const encodeRow = (table: string, row: Record<string, unknown>) => {
     const cols = STANDALONE_TABLES[table].columns;
     const out: Record<string, unknown> = {};
@@ -160,12 +167,18 @@ function openStandaloneSqlite(dbFile: string): MemoryDb {
     }
     return out;
   };
-  const whereSql = (where?: Where) => {
+  const whereSql = (table: string, where?: Where) => {
     const keys = Object.keys(where || {});
     if (!keys.length) return { sql: '', values: [] as unknown[] };
+    const cols = STANDALONE_TABLES[table]?.columns || {};
     return {
       sql: ' WHERE ' + keys.map((k) => `${ident(k)} IS ?`).join(' AND '),
-      values: keys.map((k) => where?.[k] ?? null),
+      values: keys.map((k) => {
+        const v = where?.[k];
+        if (v === undefined || v === null) return null;
+        const colType = cols[k];
+        return colType ? encodeCell(colType, v) : v;
+      }),
     };
   };
 
@@ -175,16 +188,30 @@ function openStandaloneSqlite(dbFile: string): MemoryDb {
     exec(sql: string) { raw.exec(sql); },
     transaction<T>(fn: () => T): T {
       const outermost = txDepth === 0;
-      if (outermost) raw.exec('BEGIN');
+      if (outermost) {
+        txPoisoned = false;
+        raw.exec('BEGIN');
+      }
       txDepth += 1;
       try {
         const res = fn();
         txDepth -= 1;
-        if (outermost) raw.exec('COMMIT');
+        if (outermost) {
+          if (txPoisoned) {
+            try { raw.exec('ROLLBACK'); } catch { /* ignore */ }
+            txPoisoned = false;
+            throw new Error('memory-manage: transaction rolled back due to failed nested transaction');
+          }
+          raw.exec('COMMIT');
+        }
         return res;
       } catch (err) {
         txDepth -= 1;
-        if (outermost) { try { raw.exec('ROLLBACK'); } catch { /* ignore */ } }
+        txPoisoned = true;
+        if (outermost) {
+          try { raw.exec('ROLLBACK'); } catch { /* ignore */ }
+          txPoisoned = false;
+        }
         throw err;
       }
     },
@@ -210,21 +237,21 @@ function openStandaloneSqlite(dbFile: string): MemoryDb {
       const keys = Object.keys(patch).filter((k) => STANDALONE_TABLES[table].columns[k]);
       if (!keys.length) return;
       const enc = encodeRow(table, patch);
-      const w = whereSql(where);
+      const w = whereSql(table, where);
       raw.prepare(`UPDATE ${ident(table)} SET ${keys.map((k) => `${ident(k)} = ?`).join(', ')}${w.sql}`)
         .run(...keys.map((k) => enc[k] ?? null), ...w.values);
     },
     delete(table: string, where: Where) {
-      const w = whereSql(where);
+      const w = whereSql(table, where);
       raw.prepare(`DELETE FROM ${ident(table)}${w.sql}`).run(...w.values);
     },
     deleteAll(table: string) { raw.exec(`DELETE FROM ${ident(table)}`); },
     get(table: string, where: Where) {
-      const w = whereSql(where);
+      const w = whereSql(table, where);
       return decodeRow(table, raw.prepare(`SELECT * FROM ${ident(table)}${w.sql} LIMIT 1`).get(...w.values));
     },
     all(table: string, where?: Where) {
-      const w = whereSql(where);
+      const w = whereSql(table, where);
       return raw.prepare(`SELECT * FROM ${ident(table)}${w.sql}`).all(...w.values)
         .map((r: Record<string, unknown>) => decodeRow(table, r));
     },
@@ -252,6 +279,7 @@ export interface StandaloneMemoryRuntime {
 export function openStandaloneMemory(opts: {
   dataDir: string;
   config?: MemoryRuntimeConfig;
+  onUsage?: MemoryHost['recordUsage'];
 }): StandaloneMemoryRuntime {
   const dataDir = path.resolve(opts.dataDir);
   const detailsDir = path.join(dataDir, 'details');
@@ -306,6 +334,10 @@ export function openStandaloneMemory(opts: {
     return out.reverse();
   };
 
+  cancelScheduledVectorBackfill();
+  clearProfileExtractionTimers();
+  vectorSlab.reset();
+
   configureMemoryHost({
     getDb: () => db,
     getDetailsDir: () => detailsDir,
@@ -314,7 +346,32 @@ export function openStandaloneMemory(opts: {
     listSessionHeads: () => [...sessions.values()].map((s) => ({ id: s.id, title: s.title, updatedAt: s.updatedAt })),
     exportSessions: () => [...sessions.values()],
     pathOf,
+    updateSession: (id, patch) => {
+      const s = sessions.get(id);
+      if (!s) return null;
+      const allowedKeys = ['title', 'model', 'leafId', 'hermesId', 'hermesGen', 'deepSeedPending', 'updatedAt'] as const;
+      const dbPatch: Record<string, unknown> = {};
+      for (const k of allowedKeys) {
+        if (k in patch && patch[k] !== undefined) dbPatch[k] = patch[k];
+      }
+      if (!Object.keys(dbPatch).length) return s;
+      if (dbPatch.updatedAt === undefined) dbPatch.updatedAt = Date.now();
+      const prevTitle = s.title;
+      db.update('sessions', { id }, dbPatch);
+      if (typeof dbPatch.title === 'string') s.title = dbPatch.title;
+      if (typeof dbPatch.model === 'string') s.model = dbPatch.model;
+      if ('leafId' in dbPatch) s.leafId = dbPatch.leafId ? String(dbPatch.leafId) : null;
+      if ('hermesId' in dbPatch) s.hermesId = dbPatch.hermesId ? String(dbPatch.hermesId) : null;
+      if ('hermesGen' in dbPatch) s.hermesGen = dbPatch.hermesGen !== null ? Number(dbPatch.hermesGen) : null;
+      if ('deepSeedPending' in dbPatch) s.deepSeedPending = Boolean(dbPatch.deepSeedPending);
+      if (typeof dbPatch.updatedAt === 'number') s.updatedAt = dbPatch.updatedAt;
+      if (typeof dbPatch.title === 'string' && dbPatch.title !== prevTitle) {
+        emitChange({ type: 'title_updated', sessionId: id, title: s.title });
+      }
+      return s;
+    },
     onSessionChange: (fn) => { changeHooks.push(fn); },
+    ...(opts.onUsage ? { recordUsage: opts.onUsage } : {}),
   });
 
   initSearchIndex();
@@ -352,13 +409,16 @@ export function openStandaloneMemory(opts: {
         parentId: input.parentId ?? null,
         createdAt: input.createdAt ?? Date.now(),
       };
-      s.nodes.push(node);
-      s.leafId = node.id;
-      s.updatedAt = Math.max(s.updatedAt, node.createdAt);
+      const nextUpdatedAt = Math.max(s.updatedAt, node.createdAt);
       db.transaction(() => {
         db.upsert('nodes', { ...node, sessionId });
-        db.update('sessions', { id: sessionId }, { leafId: s.leafId, updatedAt: s.updatedAt });
+        db.update('sessions', { id: sessionId }, { leafId: node.id, updatedAt: nextUpdatedAt });
       });
+      const existingIdx = s.nodes.findIndex((n) => n.id === node.id);
+      if (existingIdx >= 0) s.nodes[existingIdx] = node;
+      else s.nodes.push(node);
+      s.leafId = node.id;
+      s.updatedAt = nextUpdatedAt;
       emitChange({ type: 'node_upsert', sessionId, title: s.title, node });
       return node;
     },
@@ -386,6 +446,11 @@ export function openStandaloneMemory(opts: {
     },
     getSession: (id) => sessions.get(id) || null,
     pathOf,
-    close() { db.close(); },
+    close() {
+      cancelScheduledVectorBackfill();
+      clearProfileExtractionTimers();
+      vectorSlab.reset();
+      db.close();
+    },
   };
 }
