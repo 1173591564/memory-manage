@@ -23,6 +23,8 @@ import {
 import { activeEmbeddingKey, embeddingConfigured, embedTexts } from './embeddings.js';
 import { rerankConfigured, rerankDocuments } from './reranker.js';
 import { vectorSlab } from './vector-slab.js';
+import { getBlockSignalsBatch } from './block-store.js';
+import { isEvolutionQuery } from './utils.js';
 import { exportSessions, getSession, listSessionHeads, pathOf } from './host.js';
 import type { StoredSearchChunk } from './search-index.js';
 import type { SessionTree } from './types.js';
@@ -439,6 +441,8 @@ export interface SearchChunkHit {
   titleDirectMatch: boolean;
   reranked: boolean;
   rerankScore?: number;
+  supersededByBlockId?: string | null;
+  utilityBias?: number;
 }
 
 /**
@@ -490,6 +494,18 @@ function selectRerankPool(merged: SearchChunkHit[], poolSize: number): SearchChu
   return picked;
 }
 
+export type SearchSortBy = 'relevance' | 'time_asc' | 'time_desc';
+
+export function applySearchSortBy(hits: SearchChunkHit[], sortBy?: SearchSortBy): SearchChunkHit[] {
+  if (sortBy === 'time_asc') {
+    return [...hits].sort((a, b) => (a.sourceCreatedAt - b.sourceCreatedAt) || (b.score - a.score));
+  }
+  if (sortBy === 'time_desc') {
+    return [...hits].sort((a, b) => (b.sourceCreatedAt - a.sourceCreatedAt) || (b.score - a.score));
+  }
+  return hits;
+}
+
 export async function hybridSearchChunks(
   query: string,
   opts?: {
@@ -504,6 +520,8 @@ export async function hybridSearchChunks(
     minVectorSim?: number;
     useRerank?: boolean;
     rerankPoolSize?: number;
+    sortBy?: SearchSortBy;
+    includeSuperseded?: boolean;
   },
 ): Promise<{
   hits: SearchChunkHit[];
@@ -620,6 +638,12 @@ export async function hybridSearchChunks(
     return { hits: [], usedVector, usedRerank: false, rawTerms: parsed.rawTerms, contentTermCount: parsed.contentTermCount };
   }
   const hydrated = hydrateChunksByIds(candidateIds, fileChunkMap);
+  const candidateBlockIds: string[] = [];
+  for (const c of hydrated.values()) {
+    if (c.blockId) candidateBlockIds.push(c.blockId);
+  }
+  const blockSignals = candidateBlockIds.length ? getBlockSignalsBatch(candidateBlockIds) : new Map();
+  const suppressSuperseded = opts?.includeSuperseded !== true && !isEvolutionQuery(q);
 
   const lowerQ = normalizeText(q);
   const wFts = 1.0;
@@ -658,6 +682,19 @@ export async function hybridSearchChunks(
     if (c.kind === 'memory') score *= 1.15;
     if (titleDirectMatch) score *= 1.25;
 
+    const sig = c.blockId ? blockSignals.get(c.blockId) : undefined;
+    const supersededByBlockId = sig?.supersededByBlockId || null;
+    if (suppressSuperseded && supersededByBlockId) {
+      score *= 0.35;
+    }
+    const rawUtil = sig && sig.utilityCount > 0 && Number.isFinite(sig.utilityBias)
+      ? Math.max(-1, Math.min(1, sig.utilityBias))
+      : 0;
+    if (rawUtil !== 0) {
+      // 有界在线效用偏置：RRF 乘数严格锁在 [0.88, 1.12]，足以打破平局与压制 hub 噪音，绝不篡改主相关性排序
+      score *= 1 + rawUtil * 0.12;
+    }
+
     let matchType: SearchChunkHit['matchType'] = 'fts';
     if (c.kind === 'memory') matchType = 'memory';
     else if (usedVector && rFts && rVec) matchType = 'hybrid';
@@ -691,6 +728,8 @@ export async function hybridSearchChunks(
       lexCoverage: Number(lexCoverage.toFixed(4)),
       titleDirectMatch,
       reranked: false,
+      supersededByBlockId,
+      ...(rawUtil !== 0 ? { utilityBias: Number(rawUtil.toFixed(4)) } : {}),
     });
   }
 
@@ -751,7 +790,13 @@ export async function hybridSearchChunks(
         hit.reranked = true;
         // 精确代码标识符/严格词法全中在 Reranker 低置信时保底微加权，避免罕见代码符号被通用语义模型压低
         const exactLexFloor = hit.strictHit && hit.lexCoverage >= 0.85 ? 0.18 : 0;
-        hit.rerankScore = Number(Math.min(1, item.score + exactLexFloor).toFixed(4));
+        const supPenalty = suppressSuperseded && hit.supersededByBlockId ? 0.25 : 0;
+        const rawU = typeof hit.utilityBias === 'number' && Number.isFinite(hit.utilityBias)
+          ? Math.max(-1, Math.min(1, hit.utilityBias))
+          : 0;
+        // 严格防假前提：正效用偏置（≤+0.06）仅在 Rerank 原分 >= 0.08 时生效，绝不把 0.005 假前提顶过 0.20 门控
+        const utilDelta = rawU > 0 ? (item.score >= 0.08 ? rawU * 0.06 : 0) : (rawU * 0.06);
+        hit.rerankScore = Number(Math.max(0, Math.min(1, item.score + exactLexFloor + utilDelta) - supPenalty).toFixed(4));
         ordered.push(hit);
       }
       // 按 Reranker 校准分降序，仅在极近分（< 0.005）时由 RRF 打破平局
@@ -769,7 +814,7 @@ export async function hybridSearchChunks(
         }
       }
       return {
-        hits: ordered.slice(0, limit),
+        hits: applySearchSortBy(ordered.slice(0, limit), opts?.sortBy),
         usedVector,
         usedRerank,
         rawTerms: parsed.rawTerms,
@@ -779,7 +824,7 @@ export async function hybridSearchChunks(
   }
 
   return {
-    hits: merged.slice(0, limit),
+    hits: applySearchSortBy(merged.slice(0, limit), opts?.sortBy),
     usedVector,
     usedRerank,
     rawTerms: parsed.rawTerms,

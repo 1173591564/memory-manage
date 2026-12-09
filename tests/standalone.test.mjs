@@ -9,33 +9,59 @@
  *   6. Unified orchestrateCrossSessionRecall (L1 + Stage 0 hybrid recall)
  */
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
   MEMORY_VERIFY_TOOLS,
+  applyUtilityEma,
   backfillDetailFts,
+  buildDeterministicCoreDigest,
+  buildTimelineHeader,
+  classifyFollowupSignal,
+  clearFeedbackLearnerState,
+  computeFactRetentionScore,
   computeSessionBlocks,
   executeMemoryVerifyTool,
   exportAllProfileFacts,
+  formatCoreProfileDigestForPrompt,
+  formatProfileFactsForPrompt,
   getBlock,
+  getBlockSignalsBatch,
+  getCoreProfileDigest,
+  getPendingFeedbackTrace,
+  hasNestedRelationCue,
   hybridSearchChunks,
   importProfileFacts,
   indexDetailMetaSlice,
+  isEvolutionQuery,
   listBlockDetails,
+  listProfileFacts,
   listSessionBlockIndex,
+  markBlockSuperseded,
   matchProfileFacts,
   normalizeUsage,
   openStandaloneMemory,
   orchestrateCrossSessionRecall,
+  pruneExcessProfileFacts,
   readBlockDetail,
   readBlockFull,
+  recallCrossSessionMemory,
+  recordTurnRecallTrace,
+  refreshCoreProfileDigest,
   removeNodeDetails,
   saveBlockDetail,
   saveMemoryCheckpoint,
   searchBlockDetails,
+  selectExistingFactsForExtraction,
+  supersedeProfileFact,
+  updateBlockUtility,
+  updateProfileFact,
+  updateProfileFactUtility,
   upsertProfileFact,
 } from '../dist/index.js';
 
@@ -634,6 +660,606 @@ test('fail-closed allowedSessionIds, >200 fuzzy isolation, single-line match win
     assert.equal(uNorm.prompt_cache_hit_tokens, 600);
     assert.equal(uNorm.prompt_cache_miss_tokens, 400);
     assert.equal(uNorm.reasoning_tokens, 150);
+  } finally {
+    mem.close();
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('mvp-4 phase 1: v6->v7 zero-reembed upgrade, block signal preservation, L1 version chain, sortBy & dual-view timeline', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'memory-manage-mvp4-p1-'));
+  let mem = null;
+  try {
+    // 1. Pre-populate a legacy v6 SQLite schema (without v7 columns) + an existing vector BLOB in searchChunks
+    const dbPath = path.join(tmpDir, 'memory.db');
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        model TEXT,
+        createdAt INTEGER,
+        updatedAt INTEGER,
+        leafId TEXT,
+        hermesId TEXT,
+        hermesGen INTEGER,
+        deepSeedPending INTEGER
+      );
+      CREATE TABLE nodes (
+        id TEXT PRIMARY KEY,
+        sessionId TEXT,
+        parentId TEXT,
+        role TEXT,
+        content TEXT,
+        reasoning TEXT,
+        model TEXT,
+        createdAt INTEGER,
+        deep INTEGER,
+        artifactHtml TEXT,
+        tools TEXT,
+        files TEXT,
+        annotations TEXT,
+        serverCalls TEXT,
+        usage TEXT
+      );
+      CREATE TABLE blocks (
+        id TEXT PRIMARY KEY,
+        sessionId TEXT,
+        userNodeId TEXT,
+        assistantNodeId TEXT,
+        turnIndex INTEGER,
+        isActive INTEGER,
+        hasDetails INTEGER,
+        detailSummary TEXT,
+        createdAt INTEGER,
+        updatedAt INTEGER
+      );
+      CREATE TABLE userProfileFacts (
+        id TEXT PRIMARY KEY,
+        category TEXT,
+        fact TEXT,
+        sourceSessionId TEXT,
+        sourceBlockId TEXT,
+        pinned INTEGER,
+        confidence REAL,
+        vecModel TEXT,
+        vecDim INTEGER,
+        vecCodec TEXT,
+        vecScale REAL,
+        vec BLOB,
+        createdAt INTEGER,
+        updatedAt INTEGER
+      );
+      CREATE TABLE searchChunks (
+        id TEXT PRIMARY KEY,
+        sessionId TEXT,
+        nodeId TEXT,
+        blockId TEXT,
+        turnIndex INTEGER,
+        sliceType TEXT,
+        kind TEXT,
+        role TEXT,
+        title TEXT,
+        section TEXT,
+        chunkIndex INTEGER,
+        sourceCreatedAt INTEGER,
+        isActive INTEGER,
+        content TEXT,
+        tokens TEXT,
+        contentHash TEXT,
+        vecModel TEXT,
+        vecDim INTEGER,
+        vecCodec TEXT,
+        vecScale REAL,
+        vec BLOB,
+        updatedAt INTEGER
+      );
+    `);
+    const legacyContent = 'legacy vec probe';
+    const legacyTitle = 'Legacy Session';
+    const legacyHash = crypto
+      .createHash('sha256')
+      .update(`v2\n${legacyTitle}\n\n${legacyContent}`)
+      .digest('hex')
+      .slice(0, 16);
+    const sampleVec = Buffer.from([10, 20, 30, 40]);
+    raw.prepare(
+      'INSERT INTO sessions (id, title, model, createdAt, updatedAt, leafId) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('legacy-sess', legacyTitle, 'default', 1700000000000, 1700000000000, 'legacy-node');
+    raw.prepare(
+      'INSERT INTO nodes (id, sessionId, parentId, role, content, createdAt) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run('legacy-node', 'legacy-sess', null, 'user', legacyContent, 1700000000000);
+    raw.prepare(
+      'INSERT INTO searchChunks (id, sessionId, nodeId, blockId, turnIndex, sliceType, kind, role, title, section, chunkIndex, sourceCreatedAt, isActive, content, tokens, contentHash, vecModel, vecDim, vecCodec, vecScale, vec, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      'legacy-sess:legacy-node:0', 'legacy-sess', 'legacy-node', 'legacy-node', 0, 'message',
+      'message', 'user', legacyTitle, '', 0, 1700000000000, 1,
+      legacyContent, legacyContent, legacyHash, 'test-model', 4, 'i8', 0.01, sampleVec, 1700000000000,
+    );
+    raw.prepare(
+      'INSERT INTO userProfileFacts (id, category, fact, confidence, pinned, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run('legacy-pf-1', 'preference', 'Legacy preference before v7', 0.9, 0, 1700000000000, 1700000000000);
+    raw.close();
+
+    // Open with standalone v7: must migrate in-place WITHOUT clearing searchChunks vectors
+    mem = openStandaloneMemory({ dataDir: tmpDir });
+    const legacyChunk = mem.db.get('searchChunks', { id: 'legacy-sess:legacy-node:0' });
+    assert.ok(legacyChunk && legacyChunk.vec && legacyChunk.vecDim === 4 && legacyChunk.vecModel === 'test-model', 'v6->v7 upgrade must preserve existing searchChunks vectors (Zero-Re-Embed)');
+    const legacyFact = listProfileFacts().find((f) => f.id === 'legacy-pf-1');
+    assert.ok(legacyFact && legacyFact.status === 'active', 'Legacy userProfileFacts rows must default to status=active');
+
+    // 2. Block signal preservation across pending -> paired transition and subsequent syncSessionBlocks
+    const sPres = mem.createSession({ title: 'Signal Preservation' });
+    const uPres = mem.addNode(sPres.id, { parentId: null, role: 'user', content: 'Preserve dynamic utility state please.' });
+    assert.equal(updateBlockUtility(uPres.id, { utilityBias: 0.42, utilityCount: 3, hubNoiseCount: 1, lastHelpfulAt: 1710000000000 }), true);
+    const aPres = mem.addNode(sPres.id, { parentId: uPres.id, role: 'assistant', content: 'Acknowledged pairing.' });
+    const pairedBlock = getBlock(aPres.id);
+    assert.ok(pairedBlock, 'Paired block must exist');
+    assert.equal(pairedBlock.utilityBias, 0.42, 'Pending user block utilityBias must migrate onto paired assistant block');
+    assert.equal(pairedBlock.utilityCount, 3);
+    assert.equal(pairedBlock.hubNoiseCount, 1);
+    assert.equal(pairedBlock.lastHelpfulAt, 1710000000000);
+
+    // Adding a second turn triggers syncSessionBlocks again — earlier block signals must remain intact
+    const uPres2 = mem.addNode(sPres.id, { parentId: aPres.id, role: 'user', content: 'Second turn in same session.' });
+    mem.addNode(sPres.id, { parentId: uPres2.id, role: 'assistant', content: 'Second reply.' });
+    const afterSync = getBlock(aPres.id);
+    assert.equal(afterSync?.utilityBias, 0.42, 'syncSessionBlocks must not wipe existing block utilityBias');
+    assert.equal(afterSync?.utilityCount, 3);
+
+    // 3. Multi-date sessions + L1 version chain + supersededByBlockId demotion vs evolution exemption + sortBy + dual-view timeline
+    const tsJan = Date.parse('2026-01-10T10:00:00Z');
+    const tsMar = Date.parse('2026-03-15T10:00:00Z');
+    const tsMay = Date.parse('2026-05-20T10:00:00Z');
+
+    const sJan = mem.createSession({ title: 'January Drink Note' });
+    const uJan = mem.addNode(sJan.id, {
+      parentId: null,
+      role: 'user',
+      content: 'My favorite morning drink is oat latte espresso brew every workday.',
+      createdAt: tsJan,
+    });
+    const aJan = mem.addNode(sJan.id, {
+      parentId: uJan.id,
+      role: 'assistant',
+      content: 'Noted: oat latte espresso brew.',
+      createdAt: tsJan + 1000,
+    });
+
+    const sMar = mem.createSession({ title: 'March Drink Shift' });
+    const uMar = mem.addNode(sMar.id, {
+      parentId: null,
+      role: 'user',
+      content: 'Switching my favorite morning drink from oat latte espresso brew to matcha green tea now.',
+      createdAt: tsMar,
+    });
+    const aMar = mem.addNode(sMar.id, {
+      parentId: uMar.id,
+      role: 'assistant',
+      content: 'Updated your morning drink to matcha green tea.',
+      createdAt: tsMar + 1000,
+    });
+
+    const sMay = mem.createSession({ title: 'May Drink Final' });
+    const uMay = mem.addNode(sMay.id, {
+      parentId: null,
+      role: 'user',
+      content: 'Actually my favorite morning drink is now pure cold brew black coffee instead of matcha.',
+      createdAt: tsMay,
+    });
+    const aMay = mem.addNode(sMay.id, {
+      parentId: uMay.id,
+      role: 'assistant',
+      content: 'Got it, favorite morning drink is pure cold brew black coffee.',
+      createdAt: tsMay + 1000,
+    });
+
+    // L1 version chain: upsert Jan -> update Mar (recordHistory) -> update May (recordHistory)
+    const pfDrink = await upsertProfileFact({
+      category: 'preference',
+      fact: 'Morning drink: oat latte espresso brew',
+      sourceSessionId: sJan.id,
+      sourceNodeId: uJan.id,
+      sourceBlockId: aJan.id,
+    });
+    const pfMar = await updateProfileFact(pfDrink.id, {
+      fact: 'Morning drink: matcha green tea',
+      sourceSessionId: sMar.id,
+      sourceNodeId: uMar.id,
+      sourceBlockId: aMar.id,
+      recordHistory: true,
+    });
+    assert.ok(pfMar && pfMar.history && pfMar.history.length === 1);
+    assert.match(pfMar.history[0].fact, /oat latte/);
+    assert.equal(getBlock(aJan.id)?.supersededByBlockId, aMar.id, 'Updating L1 fact with new sourceBlockId must mark old block superseded');
+
+    const pfMay = await updateProfileFact(pfDrink.id, {
+      fact: 'Morning drink: pure cold brew black coffee',
+      sourceSessionId: sMay.id,
+      sourceNodeId: uMay.id,
+      sourceBlockId: aMay.id,
+      recordHistory: true,
+    });
+    assert.ok(pfMay && pfMay.history && pfMay.history.length === 2);
+    assert.equal(getBlock(aMar.id)?.supersededByBlockId, aMay.id);
+    assert.equal(getBlockSignalsBatch([aJan.id, aMar.id, aMay.id]).get(aJan.id)?.supersededByBlockId, aMar.id);
+
+    // formatProfileFactsForPrompt includes inline history trail
+    const formattedProfile = formatProfileFactsForPrompt([{
+      ...pfMay,
+      score: 1,
+      matchType: 'pinned',
+    }]);
+    assert.match(formattedProfile, /演变前曾为/);
+    assert.match(formattedProfile, /oat latte/);
+
+    // supersedeProfileFact soft-hides from active list while keeping in includeSuperseded
+    const pfTemp = await upsertProfileFact({
+      category: 'habit',
+      fact: 'Temporary keto diet trial',
+      sourceSessionId: sJan.id,
+      sourceBlockId: aJan.id,
+    });
+    assert.equal(supersedeProfileFact(pfTemp.id, { newBlockId: aMay.id }), true);
+    assert.equal(listProfileFacts().some((f) => f.id === pfTemp.id), false, 'Superseded fact must not appear in default active listProfileFacts()');
+    assert.equal(listProfileFacts({ includeSuperseded: true }).some((f) => f.id === pfTemp.id && f.status === 'superseded'), true);
+
+    // Search: superseded block is penalized on normal factual queries, exempt on evolution queries
+    const scopeDrinks = new Set([sJan.id, sMar.id, sMay.id]);
+    const normalRes = await hybridSearchChunks('favorite morning drink', {
+      allowedSessionIds: scopeDrinks,
+      limit: 6,
+      useRerank: false,
+    });
+    assert.ok(normalRes.hits.length >= 3);
+    assert.equal(normalRes.hits[0].sessionId, sMay.id, 'Active May block must outrank superseded Jan/Mar blocks on normal factual query');
+    assert.equal(normalRes.hits.find((h) => h.sessionId === sJan.id)?.supersededByBlockId, aMay.id);
+
+    assert.equal(isEvolutionQuery('How did my favorite morning drink change previously?'), true);
+    assert.equal(isEvolutionQuery('我之前为什么换了喜欢的饮品？'), true);
+    assert.equal(isEvolutionQuery('What is my favorite morning drink?'), false);
+
+    // sortBy time_asc & time_desc
+    const ascRes = await hybridSearchChunks('favorite morning drink', {
+      allowedSessionIds: scopeDrinks,
+      limit: 6,
+      useRerank: false,
+      includeSuperseded: true,
+      sortBy: 'time_asc',
+    });
+    assert.equal(ascRes.hits[0].sessionId, sJan.id, 'sortBy=time_asc must place Jan first');
+    assert.equal(ascRes.hits[ascRes.hits.length - 1].sessionId, sMay.id, 'sortBy=time_asc must place May last');
+
+    const descRes = await hybridSearchChunks('favorite morning drink', {
+      allowedSessionIds: scopeDrinks,
+      limit: 6,
+      useRerank: false,
+      includeSuperseded: true,
+      sortBy: 'time_desc',
+    });
+    assert.equal(descRes.hits[0].sessionId, sMay.id, 'sortBy=time_desc must place May first');
+    assert.equal(descRes.hits[descRes.hits.length - 1].sessionId, sJan.id, 'sortBy=time_desc must place Jan last');
+
+    // Dual-view timeline header + chronological body ordering in recallCrossSessionMemory
+    const tl = buildTimelineHeader([
+      { relRank: 1, labelPrefix: '历史', sourceDate: '2026-05-20', sourceCreatedAt: tsMay, title: 'May Drink Final' },
+      { relRank: 2, labelPrefix: '历史', sourceDate: '2026-01-10', sourceCreatedAt: tsJan, title: 'January Drink Note', superseded: true },
+    ]);
+    assert.match(tl, /【证据时间轴/);
+    assert.ok(tl.indexOf('2026-01-10') < tl.indexOf('2026-05-20'), 'Timeline overview must sort chronologically OLD -> NEW');
+    assert.match(tl, /最相关/);
+    assert.match(tl, /已被后续更新取代/);
+
+    // Same-date entries return empty timeline header (zero overhead when no multi-date span)
+    assert.equal(
+      buildTimelineHeader([
+        { relRank: 1, labelPrefix: '历史', sourceDate: '2026-05-20', title: 'A' },
+        { relRank: 2, labelPrefix: '历史', sourceDate: '2026-05-20', title: 'B' },
+      ]),
+      '',
+    );
+
+    const recalled = await recallCrossSessionMemory({
+      query: 'How did my favorite morning drink evolve?',
+      allowedSessionIds: scopeDrinks,
+      limit: 4,
+      useRerank: false,
+    });
+    assert.ok(recalled.items.length >= 2);
+    assert.match(recalled.promptBlock, /【证据时间轴/);
+    const posJan = recalled.promptBlock.indexOf('January Drink Note');
+    const posMay = recalled.promptBlock.indexOf('May Drink Final');
+    // Both timeline header and body entries must place Jan before May
+    assert.ok(posJan > 0 && posMay > posJan, 'Dual-view recall block must present older Jan record before newer May record');
+    assert.match(recalled.promptBlock, /最新记录/);
+    assert.match(recalled.promptBlock, /已被后续更新取代/);
+  } finally {
+    mem?.close();
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('mvp-4 phase 2: >120 extraction window, smart 200-fact utility eviction & scoped <=200-char core digest', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'memory-manage-mvp4-p2-'));
+  const mem = openStandaloneMemory({ dataDir: tmpDir });
+  try {
+    // 1. selectExistingFactsForExtraction eliminates >120 blind spot
+    const now = Date.now();
+    const syntheticFacts = Array.from({ length: 160 }, (_, idx) => ({
+      id: `pf-syn-${idx}`,
+      category: 'preference',
+      fact: idx === 155
+        ? 'Strictly avoids lactose and uses oat milk for espresso drinks'
+        : `Routine note number ${idx} about general topic alpha`,
+      sourceSessionId: null,
+      sourceBlockId: null,
+      pinned: idx === 0,
+      confidence: 0.9,
+      status: 'active',
+      createdAt: now - idx * 60_000,
+      updatedAt: now - idx * 60_000,
+    }));
+    const selected = selectExistingFactsForExtraction(
+      syntheticFacts,
+      'Today I switched my espresso order because of lactose intolerance.',
+      120,
+    );
+    assert.equal(selected.length, 120);
+    assert.ok(selected.some((f) => f.id === 'pf-syn-0'), 'Pinned fact must always stay in extraction window');
+    assert.ok(selected.some((f) => f.id === 'pf-syn-155'), 'Topic-matching older fact #155 must survive into 120-fact extraction window');
+
+    // 2. Smart utility eviction keeps durable high-utility identity/constraint facts & soft-marks excess as forgotten
+    const oldTs = now - 120 * 86_400_000;
+    const scoreHigh = computeFactRetentionScore({
+      category: 'identity',
+      confidence: 0.95,
+      utilityBias: 0.8,
+      helpfulCount: 4,
+      updatedAt: oldTs,
+      createdAt: oldTs,
+    }, now);
+    const scoreLow = computeFactRetentionScore({
+      category: 'preference',
+      confidence: 0.5,
+      utilityBias: -0.6,
+      helpfulCount: 0,
+      updatedAt: oldTs,
+      createdAt: oldTs,
+    }, now);
+    assert.ok(scoreHigh > scoreLow, 'High-utility identity fact must outscore low-utility stale preference');
+
+    // Insert 12 facts directly and prune with small cap=8 to verify retention & soft-forgotten status
+    mem.db.transaction(() => {
+      mem.db.upsert('userProfileFacts', {
+        id: 'pf-keep-identity',
+        category: 'identity',
+        fact: 'Senior distributed systems engineer based in Tokyo',
+        pinned: false,
+        confidence: 0.95,
+        status: 'active',
+        utilityBias: 0.9,
+        utilityCount: 5,
+        helpfulCount: 5,
+        lastHelpfulAt: now,
+        createdAt: oldTs,
+        updatedAt: oldTs,
+      });
+      for (let i = 0; i < 11; i += 1) {
+        mem.db.upsert('userProfileFacts', {
+          id: `pf-filler-${i}`,
+          category: 'preference',
+          fact: `Disposable low utility filler preference ${i}`,
+          pinned: false,
+          confidence: 0.4,
+          status: 'active',
+          utilityBias: -0.5,
+          utilityCount: 2,
+          helpfulCount: 0,
+          lastHelpfulAt: null,
+          createdAt: oldTs - i * 1000,
+          updatedAt: oldTs - i * 1000,
+        });
+      }
+    });
+    const pruned = pruneExcessProfileFacts(8, 50);
+    assert.equal(pruned.forgotten, 4);
+    const activeAfterPrune = listProfileFacts();
+    assert.equal(activeAfterPrune.length, 8);
+    assert.ok(activeAfterPrune.some((f) => f.id === 'pf-keep-identity'), 'High-utility identity fact must survive smart eviction');
+    const forgottenCount = listProfileFacts({ includeSuperseded: true }).filter((f) => f.status === 'forgotten').length;
+    assert.equal(forgottenCount, 4, 'Evicted active facts must be soft-marked forgotten');
+
+    // Clear filler facts for clean core digest test
+    for (const f of listProfileFacts({ includeSuperseded: true })) {
+      mem.db.delete('userProfileFacts', { id: f.id });
+    }
+
+    // 3. Global <=200-char core digest + strict allowedSessionIds scope isolation + zero-domain-word injection
+    const sUser = mem.createSession({ title: 'User Background' });
+    const u1 = mem.addNode(sUser.id, { parentId: null, role: 'user', content: 'I am an outdoor minimalist architect who prefers concise technical advice.' });
+    const a1 = mem.addNode(sUser.id, { parentId: u1.id, role: 'assistant', content: 'Got it.' });
+
+    await upsertProfileFact({
+      category: 'identity',
+      fact: 'Minimalist architect who loves outdoor trail running',
+      sourceSessionId: sUser.id,
+      sourceBlockId: a1.id,
+    });
+    await upsertProfileFact({
+      category: 'constraint',
+      fact: 'Dislikes verbose fluff; always prefers direct structured takeaways',
+      sourceSessionId: sUser.id,
+      sourceBlockId: a1.id,
+    });
+
+    const detDigest = buildDeterministicCoreDigest(listProfileFacts(), 200);
+    assert.ok(detDigest.length > 20 && detDigest.length <= 200);
+
+    const refreshed = await refreshCoreProfileDigest({ force: true });
+    assert.ok(refreshed && refreshed.text.length > 20 && refreshed.text.length <= 220);
+    assert.match(formatCoreProfileDigestForPrompt(refreshed), /【用户核心底色（常驻）】/);
+
+    // Scope isolation checks
+    assert.equal(getCoreProfileDigest({ allowedSessionIds: new Set() }), null, 'Empty allowedSessionIds must fail closed');
+    assert.equal(getCoreProfileDigest({ allowedSessionIds: new Set(['unrelated-sid']) }), null, 'Unrelated scope must not leak core digest');
+    assert.ok(getCoreProfileDigest({ allowedSessionIds: new Set([sUser.id]) }), 'Matching scope must return core digest');
+
+    // Zero-domain-word generic prompt still receives core digest in orchestrateCrossSessionRecall
+    const sCur = mem.createSession({ title: 'Generic Prompt' });
+    const recGeneric = await orchestrateCrossSessionRecall({
+      query: 'How should I handle a stressful week ahead?',
+      sessionId: sCur.id,
+      recall: true,
+    });
+    assert.ok(recGeneric.coreDigest && recGeneric.coreDigest.length > 0);
+    assert.match(recGeneric.recallBlock, /【用户核心底色（常驻）】/);
+    assert.match(recGeneric.recallBlock, /Minimalist architect/);
+
+    // Fail-closed orchestrateCrossSessionRecall with empty allowedSessionIds must inject zero core digest
+    const recEmpty = await orchestrateCrossSessionRecall({
+      query: 'How should I handle a stressful week ahead?',
+      sessionId: sCur.id,
+      recall: true,
+      allowedSessionIds: new Set(),
+    });
+    assert.equal(recEmpty.recallBlock, '');
+  } finally {
+    mem.close();
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('mvp-4 phase 3: hasNestedRelationCue catches implicit multi-hop chains without 1-hop false positives', () => {
+  const positives = [
+    'Where did the religion associated with the Bagratuni Dynasty come into existence?',
+    'Which language is used as the official language in the country where The Indianapolis Star comes from?',
+    'At which educational organization did the author of the Lorentz ether theory receive their education?',
+    'What is the birthplace of the person who created Indiana Jones?',
+    "What languages does Amber Heard's significant other know how to speak, write, or sign?",
+    'Where was the birthplace of the founder of the institution that created Cardinal Stritch University?',
+    'what kind of music does "Born in the U.S.A." fall under according to its performer?',
+    'Which sports discipline did Jim Kelly specialize in?',
+    '我导师毕业的学校的校长是谁？',
+    '我同事推荐的那家餐厅在哪个区？',
+  ];
+  for (const q of positives) {
+    assert.equal(hasNestedRelationCue(q), true, `Expected nested relation cue for: ${q}`);
+  }
+
+  const negatives = [
+    'Which sport is Salem-Keizer Volcanoes associated with?',
+    'What is the country of citizenship of Dan Christensen?',
+    'Who is the developer of Apple DOS?',
+    'Who is the author of David Copperfield?',
+    'Who is Igor of Kiev married to?',
+    'Can you recommend a good novel for a quiet weekend?',
+    '我最喜欢的咖啡品牌是什么？',
+  ];
+  for (const q of negatives) {
+    assert.equal(hasNestedRelationCue(q), false, `Expected NO nested relation cue for 1-hop query: ${q}`);
+  }
+});
+
+test('mvp-4 phase 4: bounded EMA utility bias, Q1-A1-Q2 / 5-tuple gate, hub-noise cooling & ranking safety', async () => {
+  // 1. Bounded EMA convergence & hub-noise cooling
+  let q = 0;
+  let cnt = 0;
+  let hub = 0;
+  for (let i = 0; i < 12; i += 1) {
+    const s = applyUtilityEma(q, cnt, 1, hub);
+    q = s.utilityBias;
+    cnt = s.utilityCount;
+    hub = s.hubNoiseCount;
+  }
+  assert.ok(q > 0.9 && q <= 1.0, `Positive EMA must converge inside (0.9, 1.0], got ${q}`);
+  assert.equal(cnt, 12);
+  assert.equal(hub, 0);
+
+  // Repeated neutral retrievals (r=0) cool down hub noise once >= 3
+  let hq = 0;
+  let hc = 0;
+  let hh = 0;
+  for (let i = 0; i < 4; i += 1) {
+    const s = applyUtilityEma(hq, hc, 0, hh);
+    hq = s.utilityBias;
+    hc = s.utilityCount;
+    hh = s.hubNoiseCount;
+  }
+  assert.ok(hq < 0 && hq >= -1.0, `Hub noise cooling after 4 neutral hits must push bias negative, got ${hq}`);
+  assert.equal(hh, 4);
+
+  // 2. Fast rule gate: correction, confirmation, 5-tuple deferral & unrelated topic skip
+  assert.equal(classifyFollowupSignal('推荐镜头', '建议佳能 RF50', '不对，我早就换成索尼了', false), 'evaluate_3tuple');
+  assert.equal(classifyFollowupSignal('推荐镜头', '建议索尼 FE35', '谢谢，就按这个方案买', false), 'evaluate_3tuple');
+  assert.equal(classifyFollowupSignal('推荐镜头', '建议索尼 FE35', '为什么？', false), 'defer_5tuple');
+  assert.equal(classifyFollowupSignal('推荐镜头', '建议索尼 FE35', '为什么？', true), 'evaluate_3tuple');
+  assert.equal(classifyFollowupSignal('推荐镜头', '建议索尼 FE35', '帮我查一下明天的台风路径', false), 'skip');
+
+  // 3. Pending trace ring buffer & delayed A2 capture
+  clearFeedbackLearnerState();
+  recordTurnRecallTrace({
+    sessionId: 'sess-fb-1',
+    turnId: 'turn-1',
+    query1: 'Which lens should I pack?',
+    answer1: 'Pack your Canon 50mm.',
+    recalledBlockIds: ['blk-a', 'blk-b'],
+    recalledFactIds: ['pf-1'],
+    createdAt: Date.now(),
+  });
+  const tr = getPendingFeedbackTrace('sess-fb-1');
+  assert.ok(tr && tr.recalledBlockIds.length === 2);
+  tr.delayed = true;
+  tr.q2 = 'Why?';
+  recordTurnRecallTrace({
+    sessionId: 'sess-fb-1',
+    turnId: 'turn-2',
+    query1: 'Why?',
+    answer1: 'Because of your past portrait shoot.',
+    recalledBlockIds: [],
+    recalledFactIds: [],
+    createdAt: Date.now(),
+  });
+  assert.equal(getPendingFeedbackTrace('sess-fb-1')?.a2, 'Because of your past portrait shoot.');
+
+  // 4. Retrieval ranking integration & anti-false-premise safety
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'memory-manage-mvp4-p4-'));
+  const mem = openStandaloneMemory({ dataDir: tmpDir });
+  try {
+    const sBad = mem.createSession({ title: 'Camera Note A' });
+    const uBad = mem.addNode(sBad.id, { parentId: null, role: 'user', content: 'Mirrorless travel camera kit lightweight setup notes.' });
+    const aBad = mem.addNode(sBad.id, { parentId: uBad.id, role: 'assistant', content: 'Noted kit A.' });
+
+    const sGood = mem.createSession({ title: 'Camera Note B' });
+    const uGood = mem.addNode(sGood.id, { parentId: null, role: 'user', content: 'Mirrorless travel camera kit lightweight setup notes.' });
+    const aGood = mem.addNode(sGood.id, { parentId: uGood.id, role: 'assistant', content: 'Noted kit B.' });
+
+    // Penalize sBad (-0.8) and reward sGood (+0.8)
+    assert.equal(updateBlockUtility(aBad.id, { utilityBias: -0.8, utilityCount: 3, hubNoiseCount: 2 }), true);
+    assert.equal(updateBlockUtility(aGood.id, { utilityBias: 0.8, utilityCount: 3, hubNoiseCount: 0, lastHelpfulAt: Date.now() }), true);
+
+    const res = await hybridSearchChunks('mirrorless travel camera kit', {
+      allowedSessionIds: new Set([sBad.id, sGood.id]),
+      limit: 5,
+      useRerank: false,
+    });
+    assert.ok(res.hits.length >= 2);
+    assert.equal(res.hits[0].sessionId, sGood.id, 'Helpful block (+0.8 bias) must outrank penalized block (-0.8 bias)');
+    assert.equal(res.hits[0].utilityBias, 0.8);
+
+    // Unrelated query must STILL return 0 hits (positive bias NEVER breaks relevance/false-premise safety)
+    const unrel = await hybridSearchChunks('quantum superconducting qubit cryostat', {
+      allowedSessionIds: new Set([sBad.id, sGood.id]),
+      limit: 5,
+      useRerank: false,
+    });
+    assert.equal(unrel.hits.length, 0, 'High utility bias must never surface unrelated blocks');
+
+    // Profile utility update persistence
+    const pf = await upsertProfileFact({ category: 'equipment', fact: 'Primary camera is Sony A7C II' });
+    assert.equal(updateProfileFactUtility(pf.id, { utilityBias: 0.65, utilityCount: 2, helpfulCount: 2, lastHelpfulAt: Date.now() }), true);
+    const savedPf = listProfileFacts().find((f) => f.id === pf.id);
+    assert.equal(savedPf?.utilityBias, 0.65);
+    assert.equal(savedPf?.helpfulCount, 2);
   } finally {
     mem.close();
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

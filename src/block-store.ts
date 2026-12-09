@@ -68,6 +68,15 @@ function resolveDetailFilePath(relPath: string): string | null {
 
 function rowToBlock(row: Record<string, unknown> | null | undefined): BlockRecord | null {
   if (!row || typeof row.id !== 'string' || typeof row.sessionId !== 'string') return null;
+  const utilityBias = typeof row.utilityBias === 'number' && Number.isFinite(row.utilityBias) ? row.utilityBias : 0;
+  const utilityCount = typeof row.utilityCount === 'number' && Number.isFinite(row.utilityCount) ? Math.max(0, Math.floor(row.utilityCount)) : 0;
+  const hubNoiseCount = typeof row.hubNoiseCount === 'number' && Number.isFinite(row.hubNoiseCount) ? Math.max(0, Math.floor(row.hubNoiseCount)) : 0;
+  const lastHelpfulAt = typeof row.lastHelpfulAt === 'number' && Number.isFinite(row.lastHelpfulAt) && row.lastHelpfulAt > 0
+    ? row.lastHelpfulAt
+    : null;
+  const supersededByBlockId = typeof row.supersededByBlockId === 'string' && row.supersededByBlockId.trim()
+    ? row.supersededByBlockId.trim()
+    : null;
   return {
     id: row.id,
     sessionId: row.sessionId,
@@ -77,6 +86,11 @@ function rowToBlock(row: Record<string, unknown> | null | undefined): BlockRecor
     isActive: row.isActive === true || row.isActive === 1,
     hasDetails: row.hasDetails === true || row.hasDetails === 1,
     detailSummary: typeof row.detailSummary === 'string' ? row.detailSummary : '',
+    utilityBias,
+    utilityCount,
+    hubNoiseCount,
+    lastHelpfulAt,
+    supersededByBlockId,
     createdAt: Number(row.createdAt || 0) || 0,
     updatedAt: Number(row.updatedAt || 0) || 0,
   };
@@ -278,6 +292,15 @@ export function syncSessionBlocks(sessionId: string): SessionBlockProjection | n
   const existingBlocks = (db.all('blocks', { sessionId }) as Array<Record<string, unknown>>)
     .map(rowToBlock)
     .filter((x): x is BlockRecord => !!x);
+  // 保留并迁移既有动态效用/失活字段：避免每轮 syncSessionBlocks 的 upsert 洗掉历史学习结果
+  const existingById = new Map<string, BlockRecord>();
+  const pendingByUserNode = new Map<string, BlockRecord>();
+  for (const old of existingBlocks) {
+    existingById.set(old.id, old);
+    if (!old.assistantNodeId && old.userNodeId && old.id === old.userNodeId) {
+      pendingByUserNode.set(old.userNodeId, old);
+    }
+  }
 
   db.transaction(() => {
     for (const u of rebindUpdates) {
@@ -289,6 +312,18 @@ export function syncSessionBlocks(sessionId: string): SessionBlockProjection | n
       }
     }
     for (const b of proj.blocks) {
+      const prev = existingById.get(b.id)
+        || (b.userNodeId ? pendingByUserNode.get(b.userNodeId) : undefined);
+      const utilityBias = prev?.utilityBias ?? 0;
+      const utilityCount = prev?.utilityCount ?? 0;
+      const hubNoiseCount = prev?.hubNoiseCount ?? 0;
+      const lastHelpfulAt = prev?.lastHelpfulAt ?? null;
+      const supersededByBlockId = prev?.supersededByBlockId ?? null;
+      b.utilityBias = utilityBias;
+      b.utilityCount = utilityCount;
+      b.hubNoiseCount = hubNoiseCount;
+      b.lastHelpfulAt = lastHelpfulAt;
+      b.supersededByBlockId = supersededByBlockId;
       db.upsert('blocks', {
         id: b.id,
         sessionId: b.sessionId,
@@ -298,6 +333,11 @@ export function syncSessionBlocks(sessionId: string): SessionBlockProjection | n
         isActive: b.isActive,
         hasDetails: b.hasDetails,
         detailSummary: b.detailSummary || null,
+        utilityBias,
+        utilityCount,
+        hubNoiseCount,
+        lastHelpfulAt,
+        supersededByBlockId,
         createdAt: b.createdAt,
         updatedAt: b.updatedAt,
       });
@@ -305,6 +345,117 @@ export function syncSessionBlocks(sessionId: string): SessionBlockProjection | n
   });
 
   return proj;
+}
+
+export interface BlockDynamicSignals {
+  utilityBias: number;
+  utilityCount: number;
+  hubNoiseCount: number;
+  lastHelpfulAt: number | null;
+  supersededByBlockId: string | null;
+}
+
+/** 批量回表读取 Block 的动态效用偏置与失活版本链（单次 SQL WHERE id IN，零 N+1 开销） */
+export function getBlockSignalsBatch(blockIds: string[]): Map<string, BlockDynamicSignals> {
+  const out = new Map<string, BlockDynamicSignals>();
+  const unique = [...new Set(blockIds.map((x) => String(x || '').trim()).filter(Boolean))];
+  if (!unique.length) return out;
+  const db = getDb();
+
+  if (db.kind === 'sqlite' && db.queryRaw) {
+    const batch = 200;
+    for (let i = 0; i < unique.length; i += batch) {
+      const slice = unique.slice(i, i + batch);
+      const ph = slice.map(() => '?').join(', ');
+      try {
+        const rows = db.queryRaw(
+          `SELECT id, utilityBias, utilityCount, hubNoiseCount, lastHelpfulAt, supersededByBlockId
+           FROM blocks
+           WHERE id IN (${ph})`,
+          ...slice,
+        ) as Array<Record<string, unknown>>;
+        for (const r of rows) {
+          const id = String(r.id || '');
+          if (!id) continue;
+          out.set(id, {
+            utilityBias: typeof r.utilityBias === 'number' && Number.isFinite(r.utilityBias) ? r.utilityBias : 0,
+            utilityCount: typeof r.utilityCount === 'number' && Number.isFinite(r.utilityCount) ? Math.max(0, Math.floor(r.utilityCount)) : 0,
+            hubNoiseCount: typeof r.hubNoiseCount === 'number' && Number.isFinite(r.hubNoiseCount) ? Math.max(0, Math.floor(r.hubNoiseCount)) : 0,
+            lastHelpfulAt: typeof r.lastHelpfulAt === 'number' && Number.isFinite(r.lastHelpfulAt) && r.lastHelpfulAt > 0 ? r.lastHelpfulAt : null,
+            supersededByBlockId: typeof r.supersededByBlockId === 'string' && r.supersededByBlockId.trim() ? r.supersededByBlockId.trim() : null,
+          });
+        }
+      } catch {
+        // 兼容未升 v7 的只读老库
+        return out;
+      }
+    }
+    return out;
+  }
+
+  for (const id of unique) {
+    const raw = db.get('blocks', { id }) as Record<string, unknown> | null;
+    const b = rowToBlock(raw);
+    if (!b) continue;
+    out.set(id, {
+      utilityBias: b.utilityBias ?? 0,
+      utilityCount: b.utilityCount ?? 0,
+      hubNoiseCount: b.hubNoiseCount ?? 0,
+      lastHelpfulAt: b.lastHelpfulAt ?? null,
+      supersededByBlockId: b.supersededByBlockId ?? null,
+    });
+  }
+  return out;
+}
+
+/** 将某旧 Block 标记为已被新 Block 推翻/取代（版本链，绝不物理删除原话） */
+export function markBlockSuperseded(oldBlockId: string | null | undefined, newBlockId: string | null | undefined): boolean {
+  const oldId = String(oldBlockId || '').trim();
+  const newId = String(newBlockId || '').trim();
+  if (!oldId || !newId || oldId === newId) return false;
+  if (!SAFE_ID_RE.test(oldId) || !SAFE_ID_RE.test(newId)) return false;
+  const db = getDb();
+  const existing = db.get('blocks', { id: oldId }) as Record<string, unknown> | null;
+  if (!existing) return false;
+  db.update('blocks', { id: oldId }, { supersededByBlockId: newId, updatedAt: Date.now() });
+  return true;
+}
+
+/** 更新单个 Block 的在线效用偏置与噪音/失活信号 */
+export function updateBlockUtility(
+  blockId: string,
+  patch: {
+    utilityBias?: number;
+    utilityCount?: number;
+    hubNoiseCount?: number;
+    lastHelpfulAt?: number | null;
+    supersededByBlockId?: string | null;
+  },
+): boolean {
+  const id = String(blockId || '').trim();
+  if (!id || !SAFE_ID_RE.test(id)) return false;
+  const db = getDb();
+  const existing = db.get('blocks', { id }) as Record<string, unknown> | null;
+  if (!existing) return false;
+  const dbPatch: Record<string, unknown> = { updatedAt: Date.now() };
+  if (typeof patch.utilityBias === 'number' && Number.isFinite(patch.utilityBias)) {
+    dbPatch.utilityBias = Math.max(-1, Math.min(1, Number(patch.utilityBias.toFixed(4))));
+  }
+  if (typeof patch.utilityCount === 'number' && Number.isFinite(patch.utilityCount)) {
+    dbPatch.utilityCount = Math.max(0, Math.floor(patch.utilityCount));
+  }
+  if (typeof patch.hubNoiseCount === 'number' && Number.isFinite(patch.hubNoiseCount)) {
+    dbPatch.hubNoiseCount = Math.max(0, Math.floor(patch.hubNoiseCount));
+  }
+  if (patch.lastHelpfulAt !== undefined) {
+    dbPatch.lastHelpfulAt = patch.lastHelpfulAt && patch.lastHelpfulAt > 0 ? Math.floor(patch.lastHelpfulAt) : null;
+  }
+  if (patch.supersededByBlockId !== undefined) {
+    const sup = patch.supersededByBlockId ? String(patch.supersededByBlockId).trim() : null;
+    dbPatch.supersededByBlockId = sup && sup !== id && SAFE_ID_RE.test(sup) ? sup : null;
+  }
+  db.update('blocks', { id }, dbPatch);
+  return true;
 }
 
 /** 在助手回复落盘时，把 t0 阶段挂在 userNodeId 上的冷细节（如深度文本附件）确定性重绑到 assistant Block */

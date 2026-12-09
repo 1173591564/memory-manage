@@ -14,8 +14,58 @@ import { hybridSearchChunks, type SearchChunkHit } from './search.js';
 import { getSession, pathOf } from './host.js';
 import { getBlock, getSessionActiveBlocks, listBlockDetails, resolveNodeBlockId } from './block-store.js';
 import { formatDateYmd } from './tokenizer.js';
+import { isEvolutionQuery } from './utils.js';
 import type { StoredSearchChunk } from './search-index.js';
 import type { RecallItem } from './types.js';
+
+export { isEvolutionQuery };
+
+export interface TimelineEntryMeta {
+  relRank: number;
+  labelPrefix?: string;
+  sourceDate?: string;
+  sourceCreatedAt?: number;
+  title: string;
+  superseded?: boolean;
+}
+
+/**
+ * 构建双视角「证据时间轴目录」（~80–120 tokens）：
+ *   - 仅当存在 ≥2 条证据且跨越 ≥2 个不同日期或时间戳时输出；
+ *   - 明确声明按「对话记录时间」升序排列，若正文含具体事件日期以正文为准，避免混淆记录时间与事件时间。
+ */
+export function buildTimelineHeader(entries: TimelineEntryMeta[]): string {
+  if (entries.length < 2) return '';
+  const distinctDates = new Set(entries.map((e) => e.sourceDate || '').filter(Boolean));
+  const distinctTs = new Set(entries.map((e) => e.sourceCreatedAt || 0).filter((t) => t > 0));
+  if (distinctDates.size < 2 && distinctTs.size < 2) return '';
+
+  const sorted = [...entries].sort((a, b) => {
+    const ta = a.sourceCreatedAt || 0;
+    const tb = b.sourceCreatedAt || 0;
+    if (ta && tb && ta !== tb) return ta - tb;
+    const da = a.sourceDate || '';
+    const db = b.sourceDate || '';
+    if (da !== db) return da.localeCompare(db);
+    return a.relRank - b.relRank;
+  });
+
+  const prefix = entries[0]?.labelPrefix || '历史';
+  const rows: string[] = [
+    '\n【证据时间轴（按对话记录时间从早到晚；若正文明确提到具体事件日期，以正文为准）】',
+  ];
+  for (let i = 0; i < sorted.length; i += 1) {
+    const e = sorted[i];
+    const dStr = e.sourceDate || '未知日期';
+    const tags: string[] = [`相关度第${e.relRank}`];
+    if (e.relRank === 1) tags.push('最相关');
+    if (i === sorted.length - 1) tags.push('最新记录');
+    if (e.superseded) tags.push('已被后续更新取代');
+    const cleanTitle = String(e.title || '历史对话').replace(/\s+/g, ' ').trim().slice(0, 36);
+    rows.push(`${i + 1}. ${dStr} → [${prefix}#${e.relRank}] 《${cleanTitle}》 (${tags.join(' · ')})`);
+  }
+  return rows.join('\n');
+}
 
 const DEFAULT_LIMIT = 5;
 const AGGREGATION_LIMIT = 9;
@@ -78,6 +128,38 @@ export function isComplexHistoryQuery(query: string): boolean {
   const q = String(query || '').trim();
   if (q.length < 4) return false;
   return AGGREGATION_RE.test(q) || MULTI_HOP_RE.test(q);
+}
+
+const NESTED_REL_EN_CLAUSE_RE =
+  /\b(?:where|who|which|what|at\s+which|in\s+which)\b.{0,100}\bthe\s+(?:person|author|creator|founder|director|performer|writer|country|city|location|language|religion|sport|genre|work|institution|organization|company|university|school|team|brand|place|restaurant|hotel|doctor|friend|colleague|manager|boss)\s+(?:who|that|which|where|associated\s+with|made\s+famous\s+by|created|founded|originat\w+)/i;
+
+const NESTED_REL_EN_CHAIN_RE =
+  /\b(?:where|at\s+which|in\s+which|which\s+(?:city|country|language|sport|organization|educational|university|school|music|genre)|what\s+(?:is\s+the\s+(?:birthplace|capital|language|sport|religion|founder|city|country)|languages?))\b.{0,70}\b(?:did|does|do|is|was|of)\s+the\s+(?:author|creator|founder|director|performer|writer|inventor|person|country|originating\s+country|music\s+genre|religion|language|sport|work|institution|organization)\s+(?:of|who|that|which|where|associated\s+with)\b/i;
+
+const NESTED_REL_EN_POSSESSIVE_RE =
+  /\b[\p{L}][\p{L}\d._-]{1,30}(?:'s|’s)\s+(?:significant\s+other|spouse|partner|wife|husband|sport|official\s+language|language|country|hometown|birthplace|founder|author|creator|company|employer|school|university|team|boss|manager|mentor|friend|colleague)\b/iu;
+
+const NESTED_REL_EN_INDIRECT_RE =
+  /\b(?:according\s+to\s+(?:its|their|his|her)\s+(?:performer|author|creator|founder|director|owner)|plays?\s+a\s+(?:special\s+)?position|specialize(?:s|d)?\s+in)\b/i;
+
+const NESTED_REL_ZH_RE =
+  /(?:的[^\s，。？！]{1,12}的[^\s，。？！]{1,12}(?:是|在|叫|哪|谁|什么|多少))|(?:(?:推荐|买|去|认识|提到|换|用)的那(?:家|个|所|位|本|款|部|支|台)[^\s，。？！]{1,16}(?:的|在|是|叫|哪|谁|什么))/;
+
+/**
+ * 零 LLM 隐式多跳 / 关系嵌套问句检测器（不含任何专名硬编码）：
+ * 识别需要经过中间桥接实体才能得到最终答案的关系链问句（如「X 创作者的出生地」「X 所在国家的官方语言」「我导师毕业的大学在哪个城市」），
+ * 触发 Stage 0 精排锚定第 1 跳 → 携带第 1 跳种子无缝续查 Stage 2 第 2/3 跳。
+ */
+export function hasNestedRelationCue(query: string): boolean {
+  const q = String(query || '').trim();
+  if (q.length < 8) return false;
+  return (
+    NESTED_REL_EN_CLAUSE_RE.test(q)
+    || NESTED_REL_EN_CHAIN_RE.test(q)
+    || NESTED_REL_EN_POSSESSIVE_RE.test(q)
+    || NESTED_REL_EN_INDIRECT_RE.test(q)
+    || NESTED_REL_ZH_RE.test(q)
+  );
 }
 
 const WORD_NUM: Record<string, number> = {
@@ -562,6 +644,7 @@ export async function recallCrossSessionMemory(opts: {
   maxChars?: number;
   useRerank?: boolean;
   exposeEscapeHatch?: boolean;
+  chronologicalOrder?: boolean;
   dateFrom?: string | null;
   dateTo?: string | null;
   nowMs?: number;
@@ -570,6 +653,7 @@ export async function recallCrossSessionMemory(opts: {
   if (q.length < 2) return { items: [], promptBlock: '' };
 
   const aggregation = isAggregationQuery(q);
+  const evolution = isEvolutionQuery(q);
   const defaultLim = aggregation ? AGGREGATION_LIMIT : DEFAULT_LIMIT;
   const limit = Math.max(1, Math.min(12, opts.limit || defaultLim));
   const defaultMaxChars = aggregation ? AGGREGATION_MAX_CHARS : DEFAULT_MAX_CHARS;
@@ -589,6 +673,7 @@ export async function recallCrossSessionMemory(opts: {
       allowedSessionIds: opts.allowedSessionIds || null,
       allowCurrentSessionNodeIds: allowCurNodes,
       useRerank: opts.useRerank,
+      includeSuperseded: evolution,
       dateFrom: df,
       dateTo: dt,
     });
@@ -644,9 +729,11 @@ export async function recallCrossSessionMemory(opts: {
           score: h.reranked && h.rerankScore !== undefined ? h.rerankScore : h.score,
           matchType: h.matchType,
           sourceDate: sourceDate || undefined,
+          sourceCreatedAt: h.sourceCreatedAt || h.updatedAt || 0,
           section: h.section || undefined,
           reranked: h.reranked || undefined,
           rerankScore: h.rerankScore,
+          supersededByBlockId: h.supersededByBlockId || null,
         },
         hit: h,
       });
@@ -682,20 +769,34 @@ export async function recallCrossSessionMemory(opts: {
   if (!picked.length) return { items: [], promptBlock: '', stats };
 
   const lines: string[] = [
-    '【跨会话历史参考】以下是用户此前在其他对话中留下的高相关历史片段或工作记忆（每条均标明记录日期；若不同日期的记录存在状态、数量、位置、偏好、预算或方案变更，请以较新日期的事实为准作答；若与当前对话的最新要求冲突，一律以当前对话为准）：',
+    '【跨会话历史参考】以下是用户此前在其他对话中留下的高相关历史片段或工作记忆（每条均标明记录日期与相关度排名；若不同日期的记录存在状态、数量、位置、偏好、预算或方案变更，请以较新日期的事实为准作答；若与当前对话的最新要求冲突，一律以当前对话为准）：',
   ];
   let budget = maxChars;
   const accepted: RecallItem[] = [];
   const perRestFloor = Math.min(1600, Math.floor(maxChars / Math.max(1, picked.length * 1.4)));
 
+  interface RenderedRecallEntry {
+    item: RecallItem;
+    relRank: number;
+    sourceTs: number;
+    sourceDate: string;
+    kindLabel: string;
+    secTag: string;
+    linkTag: string;
+    truncated: boolean;
+    superseded: boolean;
+    finalEntry: string;
+  }
+  const renderedEntries: RenderedRecallEntry[] = [];
+
+  // 第一步：严格按相关性降序分配字数预算，确保高相关证据优先拿满预算
   for (let i = 0; i < picked.length; i += 1) {
     const { item, hit, extraHit } = picked[i];
     const kindLabel = item.kind === 'memory' ? '工作记忆' : '历史消息';
     const exposeEscapeHatch = opts.exposeEscapeHatch !== false;
-    const dateTag = item.sourceDate ? `[${item.sourceDate}] ` : '';
     const secTag = item.section && item.section !== '工作记忆' ? ` · ${item.section}` : '';
     const linkTag = `link: sessionId=${item.sessionId}${item.blockId ? ` blockId=${item.blockId}` : ''}`;
-    const estHeadLen = 96 + (item.sessionTitle?.length || 0) + secTag.length + linkTag.length;
+    const estHeadLen = 128 + (item.sessionTitle?.length || 0) + secTag.length + linkTag.length;
     const estRoom = budget - estHeadLen;
     if (estRoom < 60) break;
 
@@ -735,8 +836,7 @@ export async function recallCrossSessionMemory(opts: {
       }
     }
 
-    const header = `\n[历史${i + 1} · ${dateTag}《${item.sessionTitle}》${secTag} · ${kindLabel} | ${linkTag} | ${truncatedRefs.length ? '局部截断' : '完整呈现'}]\n`;
-    const room = budget - header.length;
+    const room = budget - estHeadLen;
     if (room < 60) break;
 
     if (body.length > room && !truncatedRefs.length && (item.blockId || hit.blockId)) {
@@ -751,9 +851,53 @@ export async function recallCrossSessionMemory(opts: {
     const bodyRoom = truncNote && room > truncNote.length + 80 ? room - truncNote.length : room;
     const clippedBody = body.length > bodyRoom ? `${body.slice(0, Math.max(40, bodyRoom - 1))}…` : body;
     const finalEntry = truncNote && room > truncNote.length + 80 ? `${clippedBody}${truncNote}` : clippedBody;
-    lines.push(`${header}${finalEntry}`);
-    budget -= header.length + finalEntry.length;
+    budget -= estHeadLen + finalEntry.length;
     accepted.push(item);
+    renderedEntries.push({
+      item,
+      relRank: i + 1,
+      sourceTs: item.sourceCreatedAt || hit.sourceCreatedAt || hit.updatedAt || 0,
+      sourceDate: item.sourceDate || '',
+      kindLabel,
+      secTag,
+      linkTag,
+      truncated: truncatedRefs.length > 0,
+      superseded: Boolean(item.supersededByBlockId),
+      finalEntry,
+    });
+  }
+
+  // 第二步：分完预算后附加双视角时间轴，并对跨多日期的证据按时间升序呈现（旧 → 新），保留相关度排名标牌
+  const timelineHeader = buildTimelineHeader(
+    renderedEntries.map((e) => ({
+      relRank: e.relRank,
+      labelPrefix: '历史',
+      sourceDate: e.sourceDate || undefined,
+      sourceCreatedAt: e.sourceTs || undefined,
+      title: e.item.sessionTitle || '历史对话',
+      superseded: e.superseded,
+    })),
+  );
+  if (timelineHeader) lines.push(timelineHeader);
+
+  const shouldChrono = opts.chronologicalOrder !== false && Boolean(timelineHeader);
+  const displayEntries = shouldChrono
+    ? [...renderedEntries].sort((a, b) => {
+        if (a.sourceTs && b.sourceTs && a.sourceTs !== b.sourceTs) return a.sourceTs - b.sourceTs;
+        if (a.sourceDate !== b.sourceDate) return a.sourceDate.localeCompare(b.sourceDate);
+        return a.relRank - b.relRank;
+      })
+    : renderedEntries;
+
+  for (let idx = 0; idx < displayEntries.length; idx += 1) {
+    const e = displayEntries[idx];
+    const dateTag = e.sourceDate ? `[${e.sourceDate}] ` : '';
+    const badges: string[] = [`相关度第${e.relRank}${e.relRank === 1 ? '·最相关' : ''}`];
+    if (shouldChrono && idx === displayEntries.length - 1) badges.push('最新记录');
+    if (e.superseded) badges.push('已被后续更新取代');
+    badges.push(e.truncated ? '局部截断' : '完整呈现');
+    const header = `\n[历史#${e.relRank} · ${dateTag}《${e.item.sessionTitle}》${e.secTag} · ${e.kindLabel} | ${e.linkTag} | ${badges.join(' · ')}]\n`;
+    lines.push(`${header}${e.finalEntry}`);
   }
 
   return {

@@ -48,6 +48,7 @@ export interface MemoryRuntimeConfig {
   rerankModel?: string;
   agenticRecall?: boolean;
   profileAutoExtract?: boolean;
+  feedbackLearning?: boolean;
   autoCompact?: boolean;
   autoCompactThreshold?: number;
 }

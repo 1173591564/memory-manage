@@ -12,13 +12,25 @@
  */
 import { getConfig, getDb } from './host.js';
 import { errorMessage, isAbortError } from './errors.js';
-import { isComplexHistoryQuery, recallCrossSessionMemory, shouldEscalateFromStage0 } from './rag-recall.js';
-import { hybridSearchChunks, type SearchChunkHit } from './search.js';
+import {
+  buildTimelineHeader,
+  hasNestedRelationCue,
+  isComplexHistoryQuery,
+  isEvolutionQuery,
+  recallCrossSessionMemory,
+  shouldEscalateFromStage0,
+} from './rag-recall.js';
+import { applySearchSortBy, hybridSearchChunks, type SearchChunkHit, type SearchSortBy } from './search.js';
 import { getSession, listSessionHeads, pathOf } from './host.js';
 import { getBlock, listBlockDetails, readBlockDetail, resolveNodeBlockId, searchBlockDetails } from './block-store.js';
 import { formatDateYmd, parseSearchQuery } from './tokenizer.js';
 import { recordUsage } from './host.js';
-import { buildProfileSourceGroundings, matchProfileFacts } from './user-profile.js';
+import {
+  buildProfileSourceGroundings,
+  formatCoreProfileDigestForPrompt,
+  getCoreProfileDigest,
+  matchProfileFacts,
+} from './user-profile.js';
 import { extractJsonObject, isDeepSeekModel, resolveEndpointUrl, SAFE_ID_RE, VALID_DETAIL_KINDS } from './utils.js';
 import type { BlockDetailKind, ChatNode, ProfileRecallItem, RecallItem, RecallTraceStep } from './types.js';
 
@@ -60,6 +72,11 @@ const AGENT_TOOLS = [
           limit: {
             type: 'integer',
             description: '返回的不同历史会话数（默认 8，上限 12）',
+          },
+          sortBy: {
+            type: 'string',
+            enum: ['relevance', 'time_asc', 'time_desc'],
+            description: '可选排序视角：默认 relevance（相关度）；排查先后顺序或偏好演变过程传 time_asc；查最近最新变更传 time_desc',
           },
         },
         required: ['query'],
@@ -226,9 +243,11 @@ function buildRecallItemFromHit(h: SearchChunkHit): RecallItem {
     score: h.score,
     matchType: h.matchType,
     sourceDate: sourceDate || undefined,
+    sourceCreatedAt: h.sourceCreatedAt || h.updatedAt || 0,
     section: h.section || undefined,
     reranked: h.reranked || undefined,
     rerankScore: h.rerankScore,
+    supersededByBlockId: h.supersededByBlockId || null,
   };
 }
 
@@ -464,6 +483,7 @@ function parseAgentSelection(
           score: 1.0,
           matchType: 'hybrid',
           sourceDate: d || undefined,
+          sourceCreatedAt: firstUser.createdAt || sess.updatedAt || 0,
         },
         hitNodeIds: new Set<string>([firstUser.id]),
         hitBlockIds: new Set<string>(),
@@ -625,6 +645,7 @@ export async function runAgenticRecall(opts: {
   maxToolCalls?: number;
   timeoutMs?: number;
   exposeEscapeHatch?: boolean;
+  seedEvidence?: { items: RecallItem[]; promptBlock: string } | null;
   signal?: AbortSignal;
   onTrace?: (step: RecallTraceStep) => void;
 }): Promise<AgenticRecallResult | null> {
@@ -655,14 +676,34 @@ export async function runAgenticRecall(opts: {
   const endpoint = resolveEndpointUrl(String(cfg.baseUrl || 'https://api.deepseek.com'), 'chat/completions', /\/chat\/completions$/i);
   const model = agenticRecallModel();
 
+  const hasSeed = Boolean(opts.seedEvidence && opts.seedEvidence.items.length > 0 && opts.seedEvidence.promptBlock.trim());
+  const seedUserBlock = hasSeed
+    ? `\n\n【Stage 0 初筛已命中的第 1 跳线索（可能仍缺少后续桥接跳）】\n${opts.seedEvidence!.promptBlock.slice(0, 4200)}\n\n【多跳续查要求】\n1. 先从上方第 1 跳线索中找出最新生效的中间实体/桥接概念（若同一实体有不同日期的更新记录，必须以最新日期为准；切勿靠常识脑补中间实体的属性，可能与历史记录冲突）；\n2. 立刻用该中间实体作为关键词调用 search_history 追查第 2 跳（若仍指向另一中间实体则继续追查第 3 跳，每一跳都要注意最新日期覆盖旧记录）；\n3. 最终 JSON 的 selected 中，请同时保留第 1 跳与后续每一跳的关键会话 sessionId，让主模型看到完整推理链。`
+    : '';
+
   const messages: DsMessage[] = [
     { role: 'system', content: AGENT_SYSTEM_PROMPT },
-    { role: 'user', content: `今天日期：${todayYmd}\n用户提问：${q}` },
+    { role: 'user', content: `今天日期：${todayYmd}\n用户提问：${q}${seedUserBlock}` },
   ];
 
   const trace: RecallTraceStep[] = [];
   const collectedBySession = new Map<string, CollectedSessionEvidence>();
   const collectedDetails = new Map<string, CollectedDetailEvidence>();
+  if (hasSeed) {
+    for (const sit of opts.seedEvidence!.items) {
+      if (!sit?.sessionId || collectedBySession.has(sit.sessionId)) continue;
+      const fTerms = new Set<string>();
+      addFocusTerms(fTerms, q);
+      collectedBySession.set(sit.sessionId, {
+        item: sit,
+        hitNodeIds: new Set<string>(sit.nodeId ? [sit.nodeId] : []),
+        hitBlockIds: new Set<string>(sit.blockId ? [sit.blockId] : []),
+        focusTerms: fTerms,
+        readByAgent: false,
+        fallbackText: sit.snippet,
+      });
+    }
+  }
   let totalCalls = 0;
   let summary = '';
   let focusedSessionHit = false;
@@ -675,6 +716,7 @@ export async function runAgenticRecall(opts: {
     const body: Record<string, unknown> = {
       model,
       stream: false,
+      temperature: 0,
       messages,
     };
     if (isDeepSeekModel(model)) {
@@ -761,6 +803,9 @@ export async function runAgenticRecall(opts: {
           const roleArg = String(args.role || 'user').toLowerCase();
           const roleFilter: 'user' | 'assistant' | null = roleArg === 'all' ? null : (roleArg === 'assistant' ? 'assistant' : 'user');
           const lim = Math.max(4, Math.min(12, Number(args.limit) || 8));
+          const rawSortBy = String(args.sortBy || 'relevance').trim().toLowerCase();
+          const sortBy: SearchSortBy = rawSortBy === 'time_asc' || rawSortBy === 'time_desc' ? rawSortBy : 'relevance';
+          const includeSuperseded = isEvolutionQuery(q) || isEvolutionQuery(subQ);
 
           const res = await hybridSearchChunks(subQ, {
             limit: lim * 2,
@@ -771,10 +816,12 @@ export async function runAgenticRecall(opts: {
             dateTo: dt,
             role: roleFilter,
             useRerank: false,
+            sortBy,
+            includeSuperseded,
           });
           // 若仅查 user 命中偏少（< 3 块）或默认查 user 时顶命中偏弱（可能答案在助手推荐/表格中），自动放宽全角色补齐
-          const topHit = res.hits[0];
-          const weakDefaultUser = !explicitRole && roleFilter === 'user' && (!topHit || (topHit.vecSim < 0.54 && !topHit.strictHit));
+          const hasStrongUserHit = res.hits.some((h) => h.vecSim >= 0.54 || h.strictHit);
+          const weakDefaultUser = !explicitRole && roleFilter === 'user' && !hasStrongUserHit;
           if (roleFilter === 'user' && (res.hits.length < 3 || weakDefaultUser)) {
             const broad = await hybridSearchChunks(subQ, {
               limit: lim * 2,
@@ -785,12 +832,18 @@ export async function runAgenticRecall(opts: {
               dateTo: dt,
               role: null,
               useRerank: false,
+              sortBy,
+              includeSuperseded,
             });
             const seenCid = new Set(res.hits.map((h) => h.chunkId));
             for (const bh of broad.hits) {
               if (!seenCid.has(bh.chunkId)) res.hits.push(bh);
             }
-            res.hits.sort((a, b) => (b.score - a.score) || (b.updatedAt - a.updatedAt));
+            if (sortBy === 'time_asc' || sortBy === 'time_desc') {
+              res.hits = applySearchSortBy(res.hits, sortBy);
+            } else {
+              res.hits.sort((a, b) => (b.score - a.score) || (b.updatedAt - a.updatedAt));
+            }
           }
 
           const sessLines: string[] = [];
@@ -820,12 +873,17 @@ export async function runAgenticRecall(opts: {
             if (seenLocalSess.has(h.sessionId)) continue;
             seenLocalSess.add(h.sessionId);
             const dateStr = h.sourceDate || formatDateYmd(h.sourceCreatedAt || h.updatedAt) || '未知日期';
-            const cleanBody = String(h.content || '').replace(/\s+/g, ' ').trim().slice(0, 520);
+            const cleanBody = sliceCenteredAroundTokens(
+              String(h.content || '').replace(/\s+/g, ' ').trim(),
+              parseSearchQuery(subQ).bm25Terms,
+              640,
+            );
             const blk = h.blockId ? getBlock(h.blockId) : null;
             const blkTag = h.blockId ? ` | blockId=${h.blockId}` : '';
             const turnTag = typeof h.turnIndex === 'number' && h.turnIndex >= 0 ? ` | turn=#${h.turnIndex + 1}` : '';
             const detTag = blk?.hasDetails && blk.detailSummary ? ` [外部细节: ${blk.detailSummary}]` : '';
-            sessLines.push(`${sessLines.length + 1}. [sessionId=${h.sessionId}${blkTag}${turnTag} | ${dateStr} | 《${h.sessionTitle}》] ${cleanBody}${detTag}`);
+            const supTag = h.supersededByBlockId ? ' [已被后续更新取代]' : '';
+            sessLines.push(`${sessLines.length + 1}. [sessionId=${h.sessionId}${blkTag}${turnTag} | ${dateStr} | 《${h.sessionTitle}》]${supTag} ${cleanBody}${detTag}`);
             if (sessLines.length >= lim) break;
           }
 
@@ -1288,7 +1346,8 @@ export async function runAgenticRecall(opts: {
       //   并且前期锁定了窄范围精确冷箱（1-3 条）或拉开显著分差的 Top-1 会话时，才提前收口；
       //   若候选池高度拥挤（如 500 条相似 ServiceNow 页面同时命中 7-8 条），保留第 3-4 轮继续深挖。
       if (
-        opts.exposeEscapeHatch !== false
+        !hasSeed
+        && opts.exposeEscapeHatch !== false
         && round >= 1
         && !roundHadSearch
         && successfulReadCount >= 1
@@ -1322,7 +1381,22 @@ export async function runAgenticRecall(opts: {
     }
 
     const exposeEscapeHatch = opts.exposeEscapeHatch !== false;
-    const finalEntries = selection.selected;
+    const finalEntries = [...selection.selected];
+    // 种子续查模式下保底保留第 1 跳最核心的 1-2 条种子会话，防止子代理只填第 2/3 跳而丢失推理链起点
+    if (hasSeed && finalEntries.length > 0 && finalEntries.length < 10) {
+      const chosenSids = new Set(finalEntries.map((e) => e.item.sessionId));
+      let preserved = 0;
+      for (const sit of opts.seedEvidence!.items) {
+        if (!sit?.sessionId || chosenSids.has(sit.sessionId)) continue;
+        const seededEntry = collectedBySession.get(sit.sessionId);
+        if (seededEntry) {
+          finalEntries.push(seededEntry);
+          chosenSids.add(sit.sessionId);
+          preserved += 1;
+          if (preserved >= 2 || finalEntries.length >= 10) break;
+        }
+      }
+    }
     const lines: string[] = [
       '【跨会话深度检索证据】系统已通过多步历史检索筛选出以下高相关历史会话原文（每条均标明真实记录日期、原件链接坐标与完整/截断状态；若不同日期存在变更请以较新日期为准；同一事件被多次提及请勿重复计数；请直接依据下方原始对话独立核对所有数字、日期、加减计算与前提是否成立；若某证据标注「局部截断」，切勿仅凭残缺片段断言某项不存在）：',
     ];
@@ -1335,13 +1409,24 @@ export async function runAgenticRecall(opts: {
     const perRestFloor = Math.min(1800, Math.floor(sessionBudget / Math.max(1, finalEntries.length * 1.3)));
 
     const selectedDetailIdSet = new Set<string>(selection.selectedDetailIds);
+    interface RenderedStage2Entry {
+      item: RecallItem;
+      relRank: number;
+      sourceTs: number;
+      sourceDate: string;
+      linkTag: string;
+      statusBadge: string;
+      superseded: boolean;
+      finalEntry: string;
+    }
+    const renderedSessionEntries: RenderedStage2Entry[] = [];
 
+    // 第一步：严格按子代理筛选/相关度顺序分配字数预算，确保核心证据优先拿满预算
     for (let i = 0; i < finalEntries.length; i += 1) {
       const entry = finalEntries[i];
       const it = entry.item;
-      const dateTag = it.sourceDate ? `[${it.sourceDate}] ` : '';
       const primaryBid = it.blockId || [...entry.hitBlockIds][0] || '';
-      const estHeadLen = 110 + (it.sessionTitle?.length || 0) + it.sessionId.length + primaryBid.length;
+      const estHeadLen = 148 + (it.sessionTitle?.length || 0) + it.sessionId.length + primaryBid.length;
       const estRoom = sessionBudget - estHeadLen;
       if (estRoom < 120 && i > 0) break;
 
@@ -1361,8 +1446,7 @@ export async function runAgenticRecall(opts: {
         ? '局部截断（未展示全貌，切勿凭局部断言某项不存在）'
         : '完整呈现';
       const linkTag = `link: sessionId=${it.sessionId}${primaryBid ? ` blockId=${primaryBid}` : ''}`;
-      const head = `\n[证据${i + 1} · ${dateTag}《${it.sessionTitle}》 | ${linkTag} | ${statusBadge}]\n`;
-      const room = sessionBudget - head.length;
+      const room = sessionBudget - estHeadLen;
       if (room < 120 && i > 0) break;
 
       if (body.length > room && rendered.truncatedBlocks.size === 0) {
@@ -1411,11 +1495,53 @@ export async function runAgenticRecall(opts: {
       const bodyRoom = footerStr && room > footerStr.length + 80 ? room - footerStr.length : room;
       const clippedBody = body.length > bodyRoom ? `${body.slice(0, Math.max(60, bodyRoom - 1))}…` : body;
       const finalEntry = footerStr && room > footerStr.length + 80 ? `${clippedBody}${footerStr}` : clippedBody;
-      lines.push(head + finalEntry);
-      const used = head.length + finalEntry.length;
+      const used = estHeadLen + finalEntry.length;
       sessionBudget -= used;
       budget -= used;
       acceptedItems.push(it);
+      renderedSessionEntries.push({
+        item: it,
+        relRank: i + 1,
+        sourceTs: it.sourceCreatedAt || getSession(it.sessionId)?.updatedAt || 0,
+        sourceDate: it.sourceDate || '',
+        linkTag,
+        statusBadge,
+        superseded: Boolean(it.supersededByBlockId),
+        finalEntry,
+      });
+    }
+
+    // 第二步：分完预算后附加双视角时间轴，并对跨多日期的证据按时间升序呈现（旧 → 新），保留相关度排名标牌
+    const timelineHeader = buildTimelineHeader(
+      renderedSessionEntries.map((e) => ({
+        relRank: e.relRank,
+        labelPrefix: '证据',
+        sourceDate: e.sourceDate || undefined,
+        sourceCreatedAt: e.sourceTs || undefined,
+        title: e.item.sessionTitle || '历史对话',
+        superseded: e.superseded,
+      })),
+    );
+    if (timelineHeader) lines.push(timelineHeader);
+
+    const shouldChrono = Boolean(timelineHeader);
+    const displaySessionEntries = shouldChrono
+      ? [...renderedSessionEntries].sort((a, b) => {
+          if (a.sourceTs && b.sourceTs && a.sourceTs !== b.sourceTs) return a.sourceTs - b.sourceTs;
+          if (a.sourceDate !== b.sourceDate) return a.sourceDate.localeCompare(b.sourceDate);
+          return a.relRank - b.relRank;
+        })
+      : renderedSessionEntries;
+
+    for (let idx = 0; idx < displaySessionEntries.length; idx += 1) {
+      const e = displaySessionEntries[idx];
+      const dateTag = e.sourceDate ? `[${e.sourceDate}] ` : '';
+      const badges: string[] = [`相关度第${e.relRank}${e.relRank === 1 ? '·最相关' : ''}`];
+      if (shouldChrono && idx === displaySessionEntries.length - 1) badges.push('最新记录');
+      if (e.superseded) badges.push('已被后续更新取代');
+      badges.push(e.statusBadge);
+      const head = `\n[证据#${e.relRank} · ${dateTag}《${e.item.sessionTitle}》 | ${e.linkTag} | ${badges.join(' · ')}]\n`;
+      lines.push(head + e.finalEntry);
     }
 
     // 按需注入被图书管理员明确选中的 Tier 3 外部细节冷快照（已强制携带非实时标签与原件链接）
@@ -1505,6 +1631,7 @@ export interface OrchestratedRecallResult {
   recallBlock: string;
   recallItems: RecallItem[];
   profileFacts: ProfileRecallItem[];
+  coreDigest?: string;
   usedAgentic: boolean;
   recallTrace?: RecallTraceStep[];
   abstained: boolean;
@@ -1543,12 +1670,23 @@ export async function orchestrateCrossSessionRecall(opts: {
   }
 
   const blocks: string[] = [];
+  let coreDigestText = '';
   let profileFacts: ProfileRecallItem[] = [];
   let profilePromptBlock = '';
   let recallItems: RecallItem[] = [];
   let usedAgentic = false;
   let recallTrace: RecallTraceStep[] | undefined;
   let agenticAbstained = false;
+
+  // 0. 极简全局常驻人格/底色卡（≤220 字，零领域词泛问不再饿死；严格遵守 allowedSessionIds 隔离）
+  try {
+    const coreDigest = getCoreProfileDigest({ allowedSessionIds: opts.allowedSessionIds });
+    const corePrompt = formatCoreProfileDigestForPrompt(coreDigest);
+    if (coreDigest && corePrompt) {
+      coreDigestText = coreDigest.text;
+      blocks.push(corePrompt);
+    }
+  } catch { /* best-effort */ }
 
   // 1. 独立用户画像/偏好层（置顶保送 + Int8 阈值 0.50，绝不过 QA Rerank 0.20）
   try {
@@ -1609,8 +1747,42 @@ export async function orchestrateCrossSessionRecall(opts: {
           exposeEscapeHatch: opts.exposeEscapeHatch,
         });
         if (recalled.items.length && recalled.promptBlock) {
-          recallItems = recalled.items;
-          blocks.push(recalled.promptBlock);
+          // 隐式关系链多跳续查：保留 Stage 0 精排锚定的第 1 跳作为种子，无缝拉起 Stage 2 追查第 2/3 跳；失败时安全回退第 1 跳
+          if (
+            !agenticAttempted
+            && getConfig().agenticRecall !== false
+            && hasNestedRelationCue(query)
+            && shouldUseAgenticRecall(query, {
+              excludeSessionId: opts.sessionId,
+              allowCurrentSessionNodeIds: opts.allowCurrentSessionNodeIds,
+              forceAgentic: true,
+            })
+          ) {
+            const ag = await runAgenticRecall({
+              query,
+              excludeSessionId: opts.sessionId,
+              allowCurrentSessionNodeIds: opts.allowCurrentSessionNodeIds,
+              allowedSessionIds: opts.allowedSessionIds,
+              nowMs: opts.nowMs,
+              maxRounds: opts.maxRounds,
+              exposeEscapeHatch: opts.exposeEscapeHatch,
+              seedEvidence: { items: recalled.items, promptBlock: recalled.promptBlock },
+              signal: opts.signal,
+              onTrace: opts.onTrace,
+            });
+            if (ag && ag.items.length && ag.promptBlock) {
+              recallItems = ag.items;
+              usedAgentic = true;
+              recallTrace = ag.trace;
+              blocks.push(ag.promptBlock);
+            } else {
+              recallItems = recalled.items;
+              blocks.push(recalled.promptBlock);
+            }
+          } else {
+            recallItems = recalled.items;
+            blocks.push(recalled.promptBlock);
+          }
         } else if (
           !agenticAttempted
           && getConfig().agenticRecall !== false
@@ -1672,6 +1844,7 @@ export async function orchestrateCrossSessionRecall(opts: {
     recallBlock: blocks.join('\n\n'),
     recallItems,
     profileFacts,
+    ...(coreDigestText ? { coreDigest: coreDigestText } : {}),
     usedAgentic,
     recallTrace,
     abstained: agenticAbstained,

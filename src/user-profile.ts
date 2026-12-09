@@ -16,11 +16,11 @@ import { errorMessage, isAbortError } from './errors.js';
 import { getDb } from './host.js';
 import { getQueryVector } from './search.js';
 import { getSession, listSessionHeads, pathOf } from './host.js';
-import { getBlock, getSessionActiveBlocks } from './block-store.js';
+import { getBlock, getSessionActiveBlocks, markBlockSuperseded } from './block-store.js';
 import { formatDateYmd, normalizeText, parseSearchQuery } from './tokenizer.js';
 import { recordUsage } from './host.js';
 import { extractJsonObject, isDeepSeekModel, resolveEndpointUrl, SAFE_ID_RE } from './utils.js';
-import type { ProfileRecallItem, UserProfileCategory, UserProfileFact } from './types.js';
+import type { ProfileFactHistoryEntry, ProfileFactStatus, ProfileRecallItem, UserProfileCategory, UserProfileFact } from './types.js';
 
 export const PROFILE_CATEGORIES: readonly UserProfileCategory[] = [
   'preference',
@@ -41,9 +41,13 @@ export const PROFILE_CATEGORY_LABELS: Record<UserProfileCategory, string> = {
 };
 
 const MAX_PROFILE_FACTS = 200;
+const MAX_ARCHIVED_FACTS = 100;
 const MAX_FACT_CHARS = 240;
 const PROFILE_VEC_THRESHOLD = 0.50;
 const EXTRACT_TIMEOUT_MS = 22_000;
+const CORE_DIGEST_META_KEY = 'profile_core_digest';
+const CORE_DIGEST_MAX_CHARS = 260;
+const CORE_DIGEST_TIMEOUT_MS = 12_000;
 
 interface StoredProfileRow {
   id: string;
@@ -53,6 +57,13 @@ interface StoredProfileRow {
   sourceBlockId?: string | null;
   pinned: boolean | number | null;
   confidence: number | null;
+  status?: string | null;
+  supersededBy?: string | null;
+  historyJson?: unknown;
+  utilityBias?: number | null;
+  utilityCount?: number | null;
+  helpfulCount?: number | null;
+  lastHelpfulAt?: number | null;
   vecModel: string | null;
   vecDim: number | null;
   vecCodec: string | null;
@@ -62,6 +73,55 @@ interface StoredProfileRow {
   updatedAt: number;
 }
 
+const MAX_HISTORY_ENTRIES = 3;
+
+function normalizeFactStatus(raw: unknown): ProfileFactStatus {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'superseded' || s === 'forgotten') return s;
+  return 'active';
+}
+
+function parseFactHistory(raw: unknown): ProfileFactHistoryEntry[] {
+  let list: unknown = raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try { list = JSON.parse(raw); } catch { list = []; }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: ProfileFactHistoryEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const fact = cleanFactText(rec.fact);
+    if (fact.length < 2) continue;
+    const key = fact.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      fact,
+      at: typeof rec.at === 'string' ? rec.at.trim().slice(0, 16) : '',
+      sourceBlockId: typeof rec.sourceBlockId === 'string' && rec.sourceBlockId.trim() ? rec.sourceBlockId.trim() : null,
+    });
+  }
+  return out.slice(-MAX_HISTORY_ENTRIES);
+}
+
+function appendFactHistory(
+  prevHistory: ProfileFactHistoryEntry[],
+  entry: ProfileFactHistoryEntry,
+): ProfileFactHistoryEntry[] {
+  const fact = cleanFactText(entry.fact);
+  if (fact.length < 2) return prevHistory.slice(-MAX_HISTORY_ENTRIES);
+  const key = fact.toLowerCase();
+  const filtered = prevHistory.filter((h) => h.fact.toLowerCase() !== key);
+  filtered.push({
+    fact,
+    at: entry.at || '',
+    sourceBlockId: entry.sourceBlockId || null,
+  });
+  return filtered.slice(-MAX_HISTORY_ENTRIES);
+}
+
 export function normalizeProfileCategory(raw: unknown): UserProfileCategory {
   const s = String(raw || '').trim().toLowerCase();
   if ((PROFILE_CATEGORIES as readonly string[]).includes(s)) return s as UserProfileCategory;
@@ -69,6 +129,7 @@ export function normalizeProfileCategory(raw: unknown): UserProfileCategory {
 }
 
 function rowToFact(r: StoredProfileRow): UserProfileFact {
+  const history = parseFactHistory(r.historyJson);
   return {
     id: r.id,
     category: normalizeProfileCategory(r.category),
@@ -77,6 +138,13 @@ function rowToFact(r: StoredProfileRow): UserProfileFact {
     sourceBlockId: r.sourceBlockId || null,
     pinned: r.pinned === true || r.pinned === 1,
     confidence: Number(r.confidence ?? 0.85) || 0.85,
+    status: normalizeFactStatus(r.status),
+    supersededBy: typeof r.supersededBy === 'string' && r.supersededBy.trim() ? r.supersededBy.trim() : null,
+    ...(history.length ? { history } : {}),
+    utilityBias: typeof r.utilityBias === 'number' && Number.isFinite(r.utilityBias) ? r.utilityBias : 0,
+    utilityCount: typeof r.utilityCount === 'number' && Number.isFinite(r.utilityCount) ? Math.max(0, Math.floor(r.utilityCount)) : 0,
+    helpfulCount: typeof r.helpfulCount === 'number' && Number.isFinite(r.helpfulCount) ? Math.max(0, Math.floor(r.helpfulCount)) : 0,
+    lastHelpfulAt: typeof r.lastHelpfulAt === 'number' && Number.isFinite(r.lastHelpfulAt) && r.lastHelpfulAt > 0 ? r.lastHelpfulAt : null,
     createdAt: Number(r.createdAt || 0) || Date.now(),
     updatedAt: Number(r.updatedAt || r.createdAt || 0) || Date.now(),
   };
@@ -86,12 +154,17 @@ function cleanFactText(raw: unknown): string {
   return String(raw ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_FACT_CHARS);
 }
 
-/** 列出全部用户画像卡片（置顶优先，其次按最近更新时间降序） */
-export function listProfileFacts(): UserProfileFact[] {
+/** 列出用户画像卡片（默认仅返回 active，传 includeSuperseded=true 包含历史版本；置顶优先，其次按最近更新时间降序） */
+export function listProfileFacts(opts?: { includeSuperseded?: boolean }): UserProfileFact[] {
   const db = getDb();
   const rows = (db.all('userProfileFacts') as StoredProfileRow[]) || [];
+  const includeSup = opts?.includeSuperseded === true;
   return rows
-    .filter((r) => r && typeof r.id === 'string' && String(r.fact || '').trim())
+    .filter((r) => {
+      if (!r || typeof r.id !== 'string' || !String(r.fact || '').trim()) return false;
+      if (!includeSup && normalizeFactStatus(r.status) !== 'active') return false;
+      return true;
+    })
     .map(rowToFact)
     .sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (b.updatedAt - a.updatedAt));
 }
@@ -142,18 +215,60 @@ export async function syncProfileFactVectors(factIds?: string[]): Promise<number
   return embedded;
 }
 
-/** 保持画像小表紧凑：超过上限时按更新时间淘汰最旧的非置顶卡片 */
-function pruneExcessProfileFacts(): void {
+/** 计算单条活跃画像卡片的长期保留分（综合时效衰减、置信度、在线效用偏置与基础类别耐久先验） */
+export function computeFactRetentionScore(r: Partial<StoredProfileRow>, nowMs = Date.now()): number {
+  const dayMs = 86_400_000;
+  const lastTouched = Math.max(
+    Number(r.updatedAt || 0),
+    Number(r.lastHelpfulAt || 0),
+    Number(r.createdAt || 0),
+  );
+  const ageDays = lastTouched > 0 ? Math.max(0, (nowMs - lastTouched) / dayMs) : 180;
+  const recency = Math.exp(-ageDays / 130);
+  const rawU = typeof r.utilityBias === 'number' && Number.isFinite(r.utilityBias) ? r.utilityBias : 0;
+  const utility = Math.max(-1, Math.min(1, rawU));
+  const helpfulBoost = Math.log1p(Math.max(0, Number(r.helpfulCount || 0))) * 0.25;
+  const cat = normalizeProfileCategory(r.category);
+  const catBonus = (cat === 'identity' || cat === 'constraint') ? 0.35 : (cat === 'equipment' ? 0.15 : 0);
+  const rawConf = typeof r.confidence === 'number' && Number.isFinite(r.confidence) ? r.confidence : 0.85;
+  const conf = Math.max(0.1, Math.min(1, rawConf));
+  return Number((recency * 0.45 + conf * 0.25 + utility * 0.50 + helpfulBoost + catBonus).toFixed(6));
+}
+
+/** 保持画像小表紧凑：仅活跃卡片计入 200 上限并按智能保留分软淘汰为 forgotten；归档行另行封顶清理 */
+export function pruneExcessProfileFacts(maxActive = MAX_PROFILE_FACTS, maxArchived = MAX_ARCHIVED_FACTS): { forgotten: number; purgedArchived: number } {
   const db = getDb();
   const rows = (db.all('userProfileFacts') as StoredProfileRow[]) || [];
-  if (rows.length <= MAX_PROFILE_FACTS) return;
-  const evictable = rows
-    .filter((r) => r.pinned !== true && r.pinned !== 1)
-    .sort((a, b) => (Number(a.updatedAt || 0) - Number(b.updatedAt || 0)));
-  const needDrop = rows.length - MAX_PROFILE_FACTS;
-  for (let i = 0; i < Math.min(needDrop, evictable.length); i += 1) {
-    db.delete('userProfileFacts', { id: evictable[i].id });
+  const activeRows = rows.filter((r) => normalizeFactStatus(r.status) === 'active');
+  const archivedRows = rows.filter((r) => normalizeFactStatus(r.status) !== 'active');
+  const now = Date.now();
+  let forgotten = 0;
+
+  if (activeRows.length > maxActive) {
+    const evictable = activeRows
+      .filter((r) => r.pinned !== true && r.pinned !== 1)
+      .sort((a, b) => (computeFactRetentionScore(a, now) - computeFactRetentionScore(b, now)) || (Number(a.updatedAt || 0) - Number(b.updatedAt || 0)));
+    const needDrop = activeRows.length - maxActive;
+    for (let i = 0; i < Math.min(needDrop, evictable.length); i += 1) {
+      db.update('userProfileFacts', { id: evictable[i].id }, {
+        status: 'forgotten',
+        updatedAt: now,
+      });
+      archivedRows.push({ ...evictable[i], status: 'forgotten', updatedAt: now });
+      forgotten += 1;
+    }
   }
+
+  let purgedArchived = 0;
+  if (archivedRows.length > maxArchived) {
+    archivedRows.sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0));
+    const needPurge = archivedRows.length - maxArchived;
+    for (let i = 0; i < Math.min(needPurge, archivedRows.length); i += 1) {
+      db.delete('userProfileFacts', { id: archivedRows[i].id });
+      purgedArchived += 1;
+    }
+  }
+  return { forgotten, purgedArchived };
 }
 
 export async function upsertProfileFact(input: {
@@ -190,6 +305,7 @@ export async function upsertProfileFact(input: {
     ? Math.max(0.1, Math.min(1, input.confidence))
     : (existing ? Number(existing.confidence ?? 0.85) : 0.9);
 
+  const existingHistory = existing ? parseFactHistory(existing.historyJson) : [];
   db.upsert('userProfileFacts', {
     id,
     category,
@@ -198,6 +314,13 @@ export async function upsertProfileFact(input: {
     sourceBlockId: input.sourceBlockId !== undefined ? (input.sourceBlockId || null) : (existing?.sourceBlockId || null),
     pinned: nextPinned,
     confidence: nextConf,
+    status: 'active',
+    supersededBy: null,
+    historyJson: existingHistory.length ? existingHistory : null,
+    utilityBias: typeof existing?.utilityBias === 'number' && Number.isFinite(existing.utilityBias) ? existing.utilityBias : 0,
+    utilityCount: typeof existing?.utilityCount === 'number' && Number.isFinite(existing.utilityCount) ? existing.utilityCount : 0,
+    helpfulCount: typeof existing?.helpfulCount === 'number' && Number.isFinite(existing.helpfulCount) ? existing.helpfulCount : 0,
+    lastHelpfulAt: typeof existing?.lastHelpfulAt === 'number' && existing.lastHelpfulAt > 0 ? existing.lastHelpfulAt : null,
     vecModel: textChanged ? null : (existing?.vecModel || null),
     vecDim: textChanged ? null : (existing?.vecDim ?? null),
     vecCodec: textChanged ? null : (existing?.vecCodec || null),
@@ -239,6 +362,7 @@ export async function updateProfileFact(
     pinned?: boolean;
     sourceSessionId?: string | null;
     sourceBlockId?: string | null;
+    recordHistory?: boolean;
     syncVector?: boolean;
   },
 ): Promise<UserProfileFact | null> {
@@ -251,17 +375,35 @@ export async function updateProfileFact(
   }
   const nextCat = patch.category !== undefined ? normalizeProfileCategory(patch.category) : normalizeProfileCategory(existing.category);
   const nextPinned = patch.pinned !== undefined ? !!patch.pinned : (existing.pinned === true || existing.pinned === 1);
-  const textChanged = nextFact !== existing.fact || nextCat !== normalizeProfileCategory(existing.category);
+  const factChanged = nextFact !== existing.fact;
+  const textChanged = factChanged || nextCat !== normalizeProfileCategory(existing.category);
+
+  let nextHistory = parseFactHistory(existing.historyJson);
+  if (patch.recordHistory && factChanged && cleanFactText(existing.fact).length >= 2) {
+    nextHistory = appendFactHistory(nextHistory, {
+      fact: existing.fact,
+      at: formatDateYmd(Number(existing.updatedAt || existing.createdAt || 0)) || '',
+      sourceBlockId: existing.sourceBlockId || null,
+    });
+  }
+  const nextSourceBlockId = patch.sourceBlockId !== undefined ? (patch.sourceBlockId || null) : (existing.sourceBlockId || null);
 
   db.update('userProfileFacts', { id }, {
     fact: nextFact,
     category: nextCat,
     pinned: nextPinned,
+    status: 'active',
+    supersededBy: null,
+    historyJson: nextHistory.length ? nextHistory : null,
     ...(patch.sourceSessionId !== undefined ? { sourceSessionId: patch.sourceSessionId || null } : {}),
-    ...(patch.sourceBlockId !== undefined ? { sourceBlockId: patch.sourceBlockId || null } : {}),
+    ...(patch.sourceBlockId !== undefined ? { sourceBlockId: nextSourceBlockId } : {}),
     ...(textChanged ? { vecModel: null, vecDim: null, vecCodec: null, vecScale: null, vec: null } : {}),
     updatedAt: Date.now(),
   });
+
+  if (patch.recordHistory && existing.sourceBlockId && nextSourceBlockId && existing.sourceBlockId !== nextSourceBlockId) {
+    markBlockSuperseded(existing.sourceBlockId, nextSourceBlockId);
+  }
 
   if (textChanged && embeddingConfigured()) {
     if (patch.syncVector) await syncProfileFactVectors([id]);
@@ -271,24 +413,333 @@ export async function updateProfileFact(
   return updated ? rowToFact(updated) : null;
 }
 
+/** 将某条旧画像软标记为已失活/被取代（保留版本轨迹并联动给对应旧 L2 Block 打上失活标记） */
+export function supersedeProfileFact(
+  id: string,
+  opts?: { supersededByFactId?: string | null; newBlockId?: string | null; status?: 'superseded' | 'forgotten' },
+): boolean {
+  const db = getDb();
+  const existing = db.get('userProfileFacts', { id }) as StoredProfileRow | null;
+  if (!existing) return false;
+  if (existing.pinned === true || existing.pinned === 1) return false;
+  if (normalizeFactStatus(existing.status) !== 'active') return false;
+  const nextStatus: ProfileFactStatus = opts?.status === 'forgotten' ? 'forgotten' : 'superseded';
+  db.update('userProfileFacts', { id }, {
+    status: nextStatus,
+    supersededBy: opts?.supersededByFactId || null,
+    updatedAt: Date.now(),
+  });
+  if (existing.sourceBlockId && opts?.newBlockId && existing.sourceBlockId !== opts.newBlockId) {
+    markBlockSuperseded(existing.sourceBlockId, opts.newBlockId);
+  }
+  syncCoreDigestAfterMutation();
+  return true;
+}
+
+export function updateProfileFactUtility(
+  id: string,
+  patch: {
+    utilityBias: number;
+    utilityCount: number;
+    helpfulCount?: number;
+    lastHelpfulAt?: number | null;
+  },
+): boolean {
+  const db = getDb();
+  const existing = db.get('userProfileFacts', { id }) as StoredProfileRow | null;
+  if (!existing) return false;
+  const clampedBias = Math.max(-1, Math.min(1, Number(patch.utilityBias) || 0));
+  const nextCount = Math.max(0, Math.floor(Number(patch.utilityCount) || 0));
+  const nextHelpful = patch.helpfulCount !== undefined
+    ? Math.max(0, Math.floor(Number(patch.helpfulCount) || 0))
+    : Math.max(0, Math.floor(Number(existing.helpfulCount || 0)));
+  db.update('userProfileFacts', { id }, {
+    utilityBias: Number(clampedBias.toFixed(4)),
+    utilityCount: nextCount,
+    helpfulCount: nextHelpful,
+    ...(patch.lastHelpfulAt !== undefined ? { lastHelpfulAt: patch.lastHelpfulAt } : {}),
+  });
+  return true;
+}
+
 export function deleteProfileFact(id: string): boolean {
   const db = getDb();
   const existing = db.get('userProfileFacts', { id });
   if (!existing) return false;
   db.delete('userProfileFacts', { id });
+  syncCoreDigestAfterMutation();
   return true;
 }
 
-/** 将命中的画像卡片格式化为稳定的独立提示块 */
-export function formatProfileFactsForPrompt(items: ProfileRecallItem[], maxChars = 1800): string {
+export interface CoreProfileDigest {
+  text: string;
+  updatedAt: number;
+  factHash: string;
+  factCount: number;
+  sessionIds: string[];
+}
+
+function computeActiveFactsHash(facts: UserProfileFact[]): string {
+  const payload = [...facts]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((f) => `${f.id}:${f.category}:${f.pinned ? 1 : 0}:${f.fact}`)
+    .join('\n');
+  return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16);
+}
+
+function collectDigestSessionIds(facts: UserProfileFact[]): string[] {
+  const sids = new Set<string>();
+  for (const f of facts) {
+    if (!f.pinned && f.sourceSessionId) sids.add(f.sourceSessionId);
+  }
+  return [...sids];
+}
+
+/** 零 LLM 确定性兜底：按 pinned -> identity -> constraint -> preference -> habit -> project 拼接 ≤maxChars 字底色卡 */
+export function buildDeterministicCoreDigest(facts: UserProfileFact[], maxChars = 200): string {
+  if (facts.length < 2) return '';
+  const priority: Record<UserProfileCategory, number> = {
+    identity: 0,
+    constraint: 1,
+    preference: 2,
+    habit: 3,
+    project: 4,
+    equipment: 5,
+  };
+  const ordered = [...facts].sort((a, b) => {
+    const pinDiff = Number(b.pinned) - Number(a.pinned);
+    if (pinDiff) return pinDiff;
+    const catDiff = (priority[a.category] ?? 9) - (priority[b.category] ?? 9);
+    if (catDiff) return catDiff;
+    return b.updatedAt - a.updatedAt;
+  });
+  const parts: string[] = [];
+  let used = 0;
+  for (const f of ordered) {
+    const clean = String(f.fact || '').replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    const sep = parts.length ? '; ' : '';
+    if (used + sep.length + clean.length > maxChars) {
+      if (!parts.length) {
+        parts.push(`${clean.slice(0, Math.max(20, maxChars - 1))}…`);
+      }
+      break;
+    }
+    parts.push(clean);
+    used += sep.length + clean.length;
+  }
+  return parts.join('; ').slice(0, maxChars);
+}
+
+function writeCoreDigestMeta(digest: CoreProfileDigest | null): void {
+  const db = getDb();
+  if (!digest || !digest.text.trim()) {
+    try { db.delete('meta', { key: CORE_DIGEST_META_KEY }); } catch { /* ignore */ }
+    return;
+  }
+  db.upsert('meta', {
+    key: CORE_DIGEST_META_KEY,
+    value: JSON.stringify(digest),
+  });
+}
+
+function syncCoreDigestAfterMutation(): void {
+  try {
+    const active = listProfileFacts();
+    if (active.length < 2) {
+      writeCoreDigestMeta(null);
+      return;
+    }
+    const existing = readRawCoreDigestMeta();
+    if (!existing) return;
+    const nextHash = computeActiveFactsHash(active);
+    if (existing.factHash !== nextHash) {
+      const text = buildDeterministicCoreDigest(active, 200);
+      writeCoreDigestMeta(text ? {
+        text,
+        updatedAt: Date.now(),
+        factHash: nextHash,
+        factCount: active.length,
+        sessionIds: collectDigestSessionIds(active),
+      } : null);
+    }
+  } catch { /* best-effort */ }
+}
+
+function readRawCoreDigestMeta(): CoreProfileDigest | null {
+  try {
+    const row = getDb().get('meta', { key: CORE_DIGEST_META_KEY }) as { value?: string } | null;
+    if (!row || typeof row.value !== 'string' || !row.value.trim()) return null;
+    const parsed = JSON.parse(row.value) as Partial<CoreProfileDigest>;
+    const text = typeof parsed.text === 'string' ? parsed.text.replace(/\s+/g, ' ').trim().slice(0, CORE_DIGEST_MAX_CHARS) : '';
+    if (!text) return null;
+    return {
+      text,
+      updatedAt: Number(parsed.updatedAt || 0) || 0,
+      factHash: typeof parsed.factHash === 'string' ? parsed.factHash : '',
+      factCount: Number(parsed.factCount || 0) || 0,
+      sessionIds: Array.isArray(parsed.sessionIds) ? parsed.sessionIds.map((s) => String(s || '')).filter(Boolean) : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 读取常驻极简核心底色卡（严格遵守 allowedSessionIds 作用域隔离，防跨作用域泄露） */
+export function getCoreProfileDigest(opts?: { allowedSessionIds?: ReadonlySet<string> | null }): CoreProfileDigest | null {
+  const allowed = opts?.allowedSessionIds ?? null;
+  if (allowed && allowed.size === 0) return null;
+  const digest = readRawCoreDigestMeta();
+  if (!digest) return null;
+  if (allowed) {
+    for (const sid of digest.sessionIds) {
+      if (!allowed.has(sid)) return null;
+    }
+  }
+  return digest;
+}
+
+export function formatCoreProfileDigestForPrompt(digest: CoreProfileDigest | null): string {
+  if (!digest || !digest.text.trim()) return '';
+  return `【用户核心底色（常驻）】${digest.text.trim()}`;
+}
+
+const CORE_DIGEST_SYSTEM_PROMPT = `Compress the user's long-term profile facts into ONE ultra-dense core persona digest (STRICTLY <= 210 characters).
+Rules:
+1. Cover only enduring identity, core values/personality traits, key hard constraints/dislikes, communication style, and overarching current priorities.
+2. Strictly match the primary language of the profile facts (English facts -> English digest; Chinese facts -> Chinese digest).
+3. Output plain single-paragraph text ONLY — no bullet points, no markdown, no preamble, no quotes. Finish every sentence cleanly under 210 characters.`;
+
+/** 写时异步/同步刷新全局常驻核心底色卡（事实未变零开销；无 API Key 时自动走零 LLM 确定性聚合） */
+export async function refreshCoreProfileDigest(opts?: {
+  force?: boolean;
+  signal?: AbortSignal;
+}): Promise<CoreProfileDigest | null> {
+  const active = listProfileFacts();
+  if (active.length < 2) {
+    writeCoreDigestMeta(null);
+    return null;
+  }
+  const factHash = computeActiveFactsHash(active);
+  const existing = readRawCoreDigestMeta();
+  if (!opts?.force && existing && existing.factHash === factHash) {
+    return existing;
+  }
+
+  const sessionIds = collectDigestSessionIds(active);
+  const cfg = getConfig();
+  let digestText = '';
+
+  if (cfg.apiKey) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), CORE_DIGEST_TIMEOUT_MS);
+    const onAbort = () => ctl.abort();
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+    if (opts?.signal?.aborted) ctl.abort();
+
+    try {
+      const priority: Record<UserProfileCategory, number> = {
+        identity: 0,
+        constraint: 1,
+        preference: 2,
+        habit: 3,
+        project: 4,
+        equipment: 5,
+      };
+      const topFacts = [...active]
+        .sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || ((priority[a.category] ?? 9) - (priority[b.category] ?? 9)) || (b.updatedAt - a.updatedAt))
+        .slice(0, 60);
+      const factList = topFacts.map((f) => `- [${f.category}] ${f.fact}`).join('\n');
+      const model = profileExtractModel();
+      const endpoint = resolveEndpointUrl(String(cfg.baseUrl || 'https://api.deepseek.com'), 'chat/completions', /\/chat\/completions$/i);
+      const reqBody: Record<string, unknown> = {
+        model,
+        stream: false,
+        temperature: 0,
+        max_tokens: 260,
+        messages: [
+          { role: 'system', content: CORE_DIGEST_SYSTEM_PROMPT },
+          { role: 'user', content: `Active profile facts (${active.length} total):\n${factList}` },
+        ],
+      };
+      if (isDeepSeekModel(model)) reqBody.thinking = { type: 'disabled' };
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        signal: ctl.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: JSON.stringify(reqBody),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+          usage?: unknown;
+        };
+        if (json.usage) {
+          recordUsage({
+            sessionId: null,
+            source: 'profile',
+            model,
+            usage: json.usage,
+          });
+        }
+        const rawOut = String(json.choices?.[0]?.message?.content || '')
+          .replace(/^["'`\s]+|["'`\s]+$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (rawOut.length >= 12) {
+          digestText = rawOut.length > CORE_DIGEST_MAX_CHARS
+            ? `${rawOut.slice(0, CORE_DIGEST_MAX_CHARS - 1)}…`
+            : rawOut;
+        }
+      }
+    } catch {
+      // Fall back cleanly to deterministic digest below
+    } finally {
+      clearTimeout(timer);
+      opts?.signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  if (!digestText) {
+    digestText = buildDeterministicCoreDigest(active, 200);
+  }
+  if (!digestText) {
+    writeCoreDigestMeta(null);
+    return null;
+  }
+
+  const next: CoreProfileDigest = {
+    text: digestText,
+    updatedAt: Date.now(),
+    factHash,
+    factCount: active.length,
+    sessionIds,
+  };
+  writeCoreDigestMeta(next);
+  return next;
+}
+
+/** 将命中的画像卡片格式化为稳定的独立提示块（带紧凑演进链，避免覆写丢失前序立场） */
+export function formatProfileFactsForPrompt(items: ProfileRecallItem[], maxChars = 2200): string {
   if (!items.length) return '';
-  const header = '【用户长期画像与偏好】以下是用户跨会话沉淀的长期设备、偏好、习惯与硬性约束（若与当前对话的最新要求冲突，一律以当前对话为准）：';
+  const header = '【用户长期画像与偏好】以下是用户跨会话沉淀的长期设备、偏好、习惯与硬性约束（含历史演变轨迹；若与当前对话的最新要求冲突，一律以当前对话为准）：';
   const lines = [header];
   let used = header.length;
   for (const it of items) {
     const label = PROFILE_CATEGORY_LABELS[it.category] || '偏好';
     const pinTag = it.pinned ? '★' : '';
-    const line = `\n- [${pinTag}${label}] ${it.fact}`;
+    let histSuffix = '';
+    if (Array.isArray(it.history) && it.history.length) {
+      const trail = it.history
+        .slice(-2)
+        .map((h) => `${h.at ? `[${h.at}] ` : ''}${h.fact.slice(0, 90)}`)
+        .join(' → ');
+      if (trail) histSuffix = `（演变前曾为: ${trail}）`;
+    }
+    const line = `\n- [${pinTag}${label}] ${it.fact}${histSuffix}`;
     if (used + line.length > maxChars && lines.length > 1) break;
     lines.push(line);
     used += line.length;
@@ -414,6 +865,7 @@ export async function matchProfileFacts(
   const allowedSessions = opts?.allowedSessionIds ?? null;
   const rows = ((db.all('userProfileFacts') as StoredProfileRow[]) || []).filter((r) => {
     if (!r || !r.fact) return false;
+    if (normalizeFactStatus(r.status) !== 'active') return false;
     if (allowedSessions && !(r.pinned === true || r.pinned === 1)) {
       return !!r.sourceSessionId && allowedSessions.has(r.sourceSessionId);
     }
@@ -443,6 +895,8 @@ export async function matchProfileFacts(
         sourceBlockId: r.sourceBlockId || null,
         pinned: true,
         score: 1,
+        status: 'active',
+        history: parseFactHistory(r.historyJson),
       });
     }
   }
@@ -461,6 +915,7 @@ export async function matchProfileFacts(
       }
       const freshRows = ((db.all('userProfileFacts') as StoredProfileRow[]) || []).filter((r) => {
         if (!r || !r.fact || pickedIds.has(r.id)) return false;
+        if (normalizeFactStatus(r.status) !== 'active') return false;
         if (allowedSessions && !(r.pinned === true || r.pinned === 1)) {
           return !!r.sourceSessionId && allowedSessions.has(r.sourceSessionId);
         }
@@ -482,7 +937,13 @@ export async function matchProfileFacts(
             if (t.length >= 2 && normFact.includes(t)) lexHits += 1;
           }
           const lexBoost = parsed.bm25Terms.length ? (lexHits / parsed.bm25Terms.length) * 0.06 : 0;
-          const score = sim + lexBoost;
+          const uCount = Number(r.utilityCount || 0);
+          const rawU = uCount > 0 && typeof r.utilityBias === 'number' && Number.isFinite(r.utilityBias)
+            ? Math.max(-1, Math.min(1, r.utilityBias))
+            : 0;
+          // 严格防假前提：正偏置仅在基础语义 sim >= 0.42 时生效，避免无关卡被顶过 0.50；负偏置始终生效以压制噪音
+          const utilDelta = rawU > 0 ? (sim >= 0.42 ? rawU * 0.05 : 0) : (rawU * 0.05);
+          const score = sim + lexBoost + utilDelta;
           if (score >= minSim) {
             scored.push({ row: r, score });
           }
@@ -500,6 +961,8 @@ export async function matchProfileFacts(
             sourceBlockId: s.row.sourceBlockId || null,
             pinned: false,
             score: Number(s.score.toFixed(4)),
+            status: 'active',
+            history: parseFactHistory(s.row.historyJson),
           });
         }
       }
@@ -531,6 +994,8 @@ export async function matchProfileFacts(
           sourceBlockId: s.row.sourceBlockId || null,
           pinned: false,
           score: Number(s.cov.toFixed(4)),
+          status: 'active',
+          history: parseFactHistory(s.row.historyJson),
         });
       }
     }
@@ -577,6 +1042,53 @@ export interface ProfileExtractResult {
   skipped?: string;
 }
 
+/** 从全量活跃画像中筛选送入提炼 Prompt 的上限窗口（消除 >120 条旧事实不可见导致的重复新增盲区） */
+export function selectExistingFactsForExtraction(
+  existing: UserProfileFact[],
+  userTranscript: string,
+  maxCount = 120,
+): UserProfileFact[] {
+  if (existing.length <= maxCount) return existing;
+  const chosen: UserProfileFact[] = [];
+  const seen = new Set<string>();
+  const push = (f: UserProfileFact) => {
+    if (seen.has(f.id) || chosen.length >= maxCount) return;
+    seen.add(f.id);
+    chosen.push(f);
+  };
+
+  // 1. 置顶卡片全部保留
+  for (const f of existing) {
+    if (f.pinned) push(f);
+  }
+  // 2. 最近更新的 40 条活跃卡片保底保留
+  const byRecency = [...existing].sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const f of byRecency.slice(0, Math.min(40, maxCount))) {
+    push(f);
+  }
+  if (chosen.length >= maxCount) return chosen;
+
+  // 3. 剩余名额按与当前会话用户发言的词法重合度择优补齐（确保 #121~#200 相关旧事实可见）
+  const terms = parseSearchQuery(userTranscript).bm25Terms.filter((t) => t.length >= 2);
+  const rest = existing
+    .filter((f) => !seen.has(f.id))
+    .map((f) => {
+      const norm = normalizeText(f.fact);
+      let hits = 0;
+      for (const t of terms) {
+        if (norm.includes(t)) hits += 1;
+      }
+      return { f, hits };
+    })
+    .sort((a, b) => (b.hits - a.hits) || (b.f.updatedAt - a.f.updatedAt));
+
+  for (const r of rest) {
+    push(r.f);
+    if (chosen.length >= maxCount) break;
+  }
+  return chosen;
+}
+
 /** 从指定会话的「仅用户发言」中增量提炼/更新长期画像（绝不改写 pinned 置顶条） */
 export async function extractProfileFromSession(
   sessionId: string,
@@ -606,7 +1118,8 @@ export async function extractProfileFromSession(
 
   const existing = listProfileFacts();
   const pinnedIds = new Set(existing.filter((f) => f.pinned).map((f) => f.id));
-  const existingLines = existing.slice(0, 120).map((f) => `- [${f.id} | ${f.category}${f.pinned ? ' | pinned不可改删' : ''}] ${f.fact}`);
+  const selectedExisting = selectExistingFactsForExtraction(existing, userTranscript, 120);
+  const existingLines = selectedExisting.map((f) => `- [${f.id} | ${f.category}${f.pinned ? ' | pinned不可改删' : ''}] ${f.fact}`);
 
   const userPayload = [
     existingLines.length ? `## 已有用户画像（共 ${existing.length} 条）\n${existingLines.join('\n')}` : '## 已有用户画像\n（暂无）',
@@ -625,6 +1138,7 @@ export async function extractProfileFromSession(
     const reqBody: Record<string, unknown> = {
       model,
       stream: false,
+      temperature: 0,
       messages: [
         { role: 'system', content: EXTRACT_PROFILE_SYSTEM_PROMPT },
         { role: 'user', content: userPayload },
@@ -669,14 +1183,15 @@ export async function extractProfileFromSession(
     let removed = 0;
     const touchedIds: string[] = [];
 
+    const activeBlocks = getSessionActiveBlocks(sessionId);
+    const sessionLatestBlockId = activeBlocks.length ? activeBlocks[activeBlocks.length - 1].id : null;
     if (Array.isArray(parsed.remove)) {
       for (const rawId of parsed.remove) {
         const rid = String(rawId || '').trim();
         if (!rid || pinnedIds.has(rid)) continue;
-        if (deleteProfileFact(rid)) removed += 1;
+        if (supersedeProfileFact(rid, { newBlockId: sessionLatestBlockId })) removed += 1;
       }
     }
-    const activeBlocks = getSessionActiveBlocks(sessionId);
     const nodeById = new Map(pathOf(session).map((n) => [n.id, n]));
     const resolveBestBlockForFact = (factText: string): string | null => {
       if (!activeBlocks.length) return null;
@@ -709,6 +1224,7 @@ export async function extractProfileFromSession(
           category: normalizeProfileCategory(rec.category),
           sourceSessionId: sessionId,
           sourceBlockId: resolveBestBlockForFact(factText),
+          recordHistory: true,
           syncVector: false,
         });
         if (ok) {
@@ -744,7 +1260,16 @@ export async function extractProfileFromSession(
       else void syncProfileFactVectors(touchedIds);
     }
 
-    return { sessionId, added, updated, removed, totalFacts: listProfileFacts().length };
+    const totalFacts = listProfileFacts().length;
+    if ((added + updated + removed > 0 && totalFacts >= 2) || (totalFacts >= 3 && !readRawCoreDigestMeta())) {
+      if (opts?.syncVectors) {
+        await refreshCoreProfileDigest({ signal: opts.signal }).catch((): null => null);
+      } else {
+        void refreshCoreProfileDigest().catch((): null => null);
+      }
+    }
+
+    return { sessionId, added, updated, removed, totalFacts };
   } catch (err) {
     if (isAbortError(err)) {
       throw Object.assign(new Error('用户画像提炼超时'), { status: 504, isUserError: true });
@@ -804,7 +1329,9 @@ export function importProfileFacts(
   const existingNormFacts = new Set<string>();
   for (const r of existing) {
     if (r?.id) existingIds.add(r.id);
-    if (r?.fact) existingNormFacts.add(normalizeText(r.fact));
+    if (r?.fact && normalizeFactStatus(r.status) === 'active') {
+      existingNormFacts.add(normalizeText(r.fact));
+    }
   }
 
   let imported = 0;
@@ -848,6 +1375,12 @@ export function importProfileFacts(
     const createdAt = Number(obj.createdAt) > 0 ? Number(obj.createdAt) : now;
     const updatedAt = Number(obj.updatedAt) > 0 ? Number(obj.updatedAt) : createdAt;
 
+    const status = normalizeFactStatus(obj.status);
+    const supersededBy = typeof obj.supersededBy === 'string' && SAFE_ID_RE.test(obj.supersededBy.trim())
+      ? obj.supersededBy.trim()
+      : null;
+    const parsedHistory = parseFactHistory(obj.history ?? obj.historyJson);
+
     db.upsert('userProfileFacts', {
       id,
       category,
@@ -856,6 +1389,13 @@ export function importProfileFacts(
       sourceBlockId,
       pinned,
       confidence,
+      status,
+      supersededBy,
+      historyJson: parsedHistory.length ? parsedHistory : null,
+      utilityBias: 0,
+      utilityCount: 0,
+      helpfulCount: 0,
+      lastHelpfulAt: null,
       vecModel: null,
       vecDim: null,
       vecCodec: null,
@@ -865,7 +1405,7 @@ export function importProfileFacts(
       updatedAt,
     });
     existingIds.add(id);
-    existingNormFacts.add(normFact);
+    if (status === 'active') existingNormFacts.add(normFact);
     imported += 1;
   }
 

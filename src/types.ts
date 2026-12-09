@@ -76,9 +76,11 @@ export interface RecallItem {
   score: number;
   matchType: 'fts' | 'vector' | 'hybrid' | 'memory';
   sourceDate?: string;
+  sourceCreatedAt?: number;
   section?: string;
   reranked?: boolean;
   rerankScore?: number;
+  supersededByBlockId?: string | null;
 }
 
 export type BlockDetailKind = 'web_search' | 'tool_call' | 'mcp_tool' | 'attachment' | 'surface' | 'reasoning';
@@ -92,6 +94,11 @@ export interface BlockRecord {
   isActive: boolean;
   hasDetails: boolean;
   detailSummary: string;
+  utilityBias?: number;
+  utilityCount?: number;
+  hubNoiseCount?: number;
+  lastHelpfulAt?: number | null;
+  supersededByBlockId?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -189,6 +196,14 @@ export interface SessionBlockIndexEntry {
 
 export type UserProfileCategory = 'preference' | 'equipment' | 'habit' | 'constraint' | 'identity' | 'project';
 
+export type ProfileFactStatus = 'active' | 'superseded' | 'forgotten';
+
+export interface ProfileFactHistoryEntry {
+  fact: string;
+  at: string;
+  sourceBlockId?: string | null;
+}
+
 export interface UserProfileFact {
   id: string;
   category: UserProfileCategory;
@@ -197,6 +212,13 @@ export interface UserProfileFact {
   sourceBlockId?: string | null;
   pinned: boolean;
   confidence: number;
+  status?: ProfileFactStatus;
+  supersededBy?: string | null;
+  history?: ProfileFactHistoryEntry[];
+  utilityBias?: number;
+  utilityCount?: number;
+  helpfulCount?: number;
+  lastHelpfulAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -209,6 +231,10 @@ export interface ProfileRecallItem {
   sourceBlockId?: string | null;
   pinned?: boolean;
   score?: number;
+  status?: ProfileFactStatus;
+  supersededBy?: string | null;
+  history?: ProfileFactHistoryEntry[];
+  utilityBias?: number;
 }
 
 export interface RecallTraceStep {

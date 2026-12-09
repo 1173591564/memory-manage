@@ -10,6 +10,7 @@ import path from 'node:path';
 import { configureMemoryHost, type MemoryDb, type MemoryHost, type MemoryRuntimeConfig, type Where } from './host.js';
 import { cancelScheduledVectorBackfill, initSearchIndex } from './search-index.js';
 import { clearProfileExtractionTimers } from './user-profile.js';
+import { clearFeedbackLearnerState } from './feedback-learner.js';
 import { vectorSlab } from './vector-slab.js';
 import type { ChatNode, SessionChangeEvent, SessionTree } from './types.js';
 
@@ -46,7 +47,10 @@ const STANDALONE_TABLES: Record<string, TableDef> = {
     pk: 'id',
     columns: {
       id: 'text', sessionId: 'text', userNodeId: 'text', assistantNodeId: 'text', turnIndex: 'int',
-      isActive: 'bool', hasDetails: 'bool', detailSummary: 'text', createdAt: 'int', updatedAt: 'int',
+      isActive: 'bool', hasDetails: 'bool', detailSummary: 'text',
+      utilityBias: 'real', utilityCount: 'int', hubNoiseCount: 'int', lastHelpfulAt: 'int',
+      supersededByBlockId: 'text',
+      createdAt: 'int', updatedAt: 'int',
     },
   },
   blockDetails: {
@@ -69,7 +73,10 @@ const STANDALONE_TABLES: Record<string, TableDef> = {
     pk: 'id',
     columns: {
       id: 'text', category: 'text', fact: 'text', sourceSessionId: 'text', sourceBlockId: 'text',
-      pinned: 'bool', confidence: 'real', vecModel: 'text', vecDim: 'int', vecCodec: 'text',
+      pinned: 'bool', confidence: 'real',
+      status: 'text', supersededBy: 'text', historyJson: 'json',
+      utilityBias: 'real', utilityCount: 'int', helpfulCount: 'int', lastHelpfulAt: 'int',
+      vecModel: 'text', vecDim: 'int', vecCodec: 'text',
       vecScale: 'real', vec: 'blob', createdAt: 'int', updatedAt: 'int',
     },
   },
@@ -131,7 +138,19 @@ function openStandaloneSqlite(dbFile: string): MemoryDb {
     const cols = Object.entries(def.columns)
       .map(([c, t]) => `${ident(c)} ${sqlType(t)}${c === def.pk ? ' PRIMARY KEY' : ''}`);
     raw.exec(`CREATE TABLE IF NOT EXISTS ${ident(table)} (${cols.join(', ')})`);
+    // 幂等补齐既有老库（如 v6 缓存）缺失的新增列，零重算、零数据丢失
+    const existingCols = new Set(
+      (raw.prepare(`PRAGMA table_info(${ident(table)})`).all() as Array<{ name?: string }>)
+        .map((r) => String(r.name || '')),
+    );
+    for (const [c, t] of Object.entries(def.columns)) {
+      if (!existingCols.has(c)) {
+        raw.exec(`ALTER TABLE ${ident(table)} ADD COLUMN ${ident(c)} ${sqlType(t)}`);
+      }
+    }
   }
+  raw.exec("UPDATE userProfileFacts SET status = 'active' WHERE status IS NULL");
+  raw.exec('CREATE INDEX IF NOT EXISTS userProfileFacts_status ON userProfileFacts (status)');
   raw.exec('CREATE INDEX IF NOT EXISTS searchChunks_sessionId ON searchChunks (sessionId)');
   raw.exec('CREATE INDEX IF NOT EXISTS searchChunks_nodeId ON searchChunks (nodeId)');
   raw.exec('CREATE INDEX IF NOT EXISTS searchChunks_blockId ON searchChunks (blockId)');
@@ -336,6 +355,7 @@ export function openStandaloneMemory(opts: {
 
   cancelScheduledVectorBackfill();
   clearProfileExtractionTimers();
+  clearFeedbackLearnerState();
   vectorSlab.reset();
 
   configureMemoryHost({
