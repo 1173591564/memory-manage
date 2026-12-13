@@ -2,20 +2,19 @@
  * 自动 / 手动记忆压缩引擎。
  *
  * 原则：
- *   1. 使用轻量快速模型（默认 `deepseek-flash`，关闭思考模式）提炼结构化 `WorkingMemory` JSON；
+ *   1. 使用轻量快速模型（由 `MemoryRuntimeConfig.fastModel` 或 `COMPACT_MODEL` 指定）提炼结构化 `WorkingMemory` JSON；
  *   2. 严格保留最近若干轮原始消息原文（默认 4 条），避免刚说完的细节失真；
  *   3. 强制保留用户手动置顶的 `pinnedNotes`，并在增量合并时尽量不丢弃历史硬性约束与排除项；
- *   4. 深度模式（Hermes）压缩后会同步换代 Hermes 线程（`hermesGen + 1`、`deepSeedPending = true`），
- *      但绝不删除本地消息，并平滑迁移活跃工作台的 `hermesGen` 使其继续可交互。
+ *   4. 压缩提交后通过通用宿主钩子 `onCompactionCommitted(sessionId, checkpointId)` 通知宿主同步外部状态。
  */
 import crypto from 'node:crypto';
 import { getConfig } from './host.js';
 import { errorMessage, isAbortError } from './errors.js';
 import { inTx } from './host.js';
-import { bumpHermesFloor, getSession, pathOf, updateSession } from './host.js';
+import { getSession, notifyCompactionCommitted, pathOf } from './host.js';
 import { computeSessionContextBudget, normalizeUsage } from './host.js';
 import { recordUsage } from './host.js';
-import { extractJsonObject, isDeepSeekModel, resolveEndpointUrl } from './utils.js';
+import { applyNoThinkingFlag, buildProviderHeaders, extractJsonObject, resolveEndpointUrl, resolveFastModel } from './utils.js';
 import {
   activeCheckpointForPath,
   emptyWorkingMemory,
@@ -29,8 +28,8 @@ import type { ChatNode, MemoryCheckpoint, SessionTree, WorkingMemory } from './t
 
 const COMPACT_TIMEOUT_MS = 25_000;
 
-function compactModel(): string {
-  return (process.env.COMPACT_MODEL || 'deepseek-flash').trim() || 'deepseek-flash';
+function compactModel(cfgFastModel?: string): string {
+  return resolveFastModel(process.env.COMPACT_MODEL, cfgFastModel);
 }
 
 const COMPACT_SYSTEM_PROMPT = `你是对话工作记忆提炼引擎。你的职责是将较早的对话记录与已有工作记忆增量合并为高密度的结构化 JSON，确保后续对话在大幅减少 Token 的同时，绝不丢失关键目标、硬性约束、已核实数据与已排除选项。
@@ -97,8 +96,6 @@ export interface CompactResult {
   afterTokens: number;
   savedTokens: number;
   compactedCount: number;
-  hermesRotated: boolean;
-  hermesGen: number;
   usedFallback: boolean;
 }
 
@@ -112,7 +109,7 @@ export async function compactSessionMemory(opts: {
   /** 活跃工作台摘要列表（可选），帮助记忆记住已有工作台 */
   activeSurfaceTitles?: string[];
   /** 深度模式换代后迁移活跃工作台代际的回调，避免循环依赖 workbench */
-  onHermesRotate?: (sessionId: string, nextGen: number) => void;
+  onCompactionCommitted?: (sessionId: string, checkpointId: string) => void;
   signal?: AbortSignal;
 }): Promise<CompactResult> {
   const cfg = getConfig();
@@ -152,8 +149,9 @@ export async function compactSessionMemory(opts: {
   const beforeTokens = beforeBudget.usedTokens;
 
   const apiKey = (process.env.COMPACT_API_KEY || cfg.apiKey || '').trim();
-  const baseUrl = (process.env.COMPACT_BASE_URL || cfg.baseUrl || 'https://api.deepseek.com').trim().replace(/\/+$/, '');
-  const model = compactModel();
+  const baseUrl = String(process.env.COMPACT_BASE_URL || cfg.baseUrl || '').trim().replace(/\/+$/, '');
+  if (!baseUrl) return null;
+  const model = compactModel(cfg.fastModel);
 
   if (!apiKey) {
     throw Object.assign(new Error('未配置 API Key，无法执行记忆压缩'), { status: 400, isUserError: true });
@@ -189,6 +187,10 @@ export async function compactSessionMemory(opts: {
 
   try {
     const endpoint = resolveEndpointUrl(baseUrl, 'chat/completions', /\/chat\/completions$/i);
+    if (!endpoint) {
+      usedFallback = true;
+      nextMemory = fallbackMergeMemory(prevMemory, toCompact);
+    } else {
     const reqBody: Record<string, unknown> = {
       model,
       stream: false,
@@ -199,14 +201,16 @@ export async function compactSessionMemory(opts: {
         { role: 'user', content: userParts.join('\n\n') },
       ],
     };
-    if (isDeepSeekModel(model)) reqBody.thinking = { type: 'disabled' };
+    applyNoThinkingFlag(reqBody, cfg.disableThinking);
     const res = await fetch(endpoint, {
       method: 'POST',
       signal: ctl.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
+      headers: buildProviderHeaders({
+        baseUrl: endpoint,
+        apiKey,
+        extraHeaders: cfg.extraHeaders,
+        sessionId: session.id,
+      }),
       body: JSON.stringify(reqBody),
     });
     if (!res.ok) {
@@ -232,6 +236,7 @@ export async function compactSessionMemory(opts: {
     } else {
       usedFallback = true;
       nextMemory = fallbackMergeMemory(prevMemory, toCompact);
+    }
     }
   } catch (err) {
     if (isAbortError(err)) {
@@ -263,26 +268,10 @@ export async function compactSessionMemory(opts: {
   previewCp.afterTokens = afterTokens;
   const savedTokens = Math.max(0, beforeTokens - afterTokens);
 
-  let hermesRotated = false;
-  let nextGen = session.hermesGen || 0;
-
   inTx(() => {
     saveMemoryCheckpoint(previewCp);
-    const live = getSession(session.id);
-    if (live?.hermesId) {
-      // 深度模式同步换代 Hermes 线程以释放服务端上下文，但保留全部本地消息与活跃工作台
-      nextGen = (live.hermesGen || 0) + 1;
-      const base = `cb-${live.id}`;
-      updateSession(live.id, {
-        hermesId: `${base}-r${nextGen}`,
-        hermesGen: nextGen,
-        forceHermes: true,
-        deepSeedPending: true,
-      });
-      bumpHermesFloor(live.id, nextGen);
-      opts.onHermesRotate?.(live.id, nextGen);
-      hermesRotated = true;
-    }
+    notifyCompactionCommitted(session.id, previewCp.id);
+    opts.onCompactionCommitted?.(session.id, previewCp.id);
   });
 
   return {
@@ -291,8 +280,6 @@ export async function compactSessionMemory(opts: {
     afterTokens,
     savedTokens,
     compactedCount: totalCompactedCount,
-    hermesRotated,
-    hermesGen: nextGen,
     usedFallback,
   };
 }

@@ -194,9 +194,24 @@ function resolveRuntimeConfig() {
   // Load .env from cwd or chatbot workspace root if present
   loadEnvFile(path.resolve(process.cwd(), '.env'));
   loadEnvFile(path.resolve(__dirname, '../../../../.env'));
+  const baseUrl = (process.env.DEEPSEEK_BASE_URL || process.env.OPENAI_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, '');
+  // Fast/librarian model default must mirror the production host bridge
+  // (lib/memory-bridge.ts): OpenCode -> deepseek-v4.1-flash, DeepSeek -> deepseek-flash.
+  // Otherwise the engine falls back to gpt-4o-mini, which OpenCode Go does not host.
+  const explicitFastModel = (process.env.AGENTIC_RECALL_MODEL || process.env.FAST_MODEL || '').trim();
+  let hostDefaultFastModel = '';
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    if (host === 'opencode.ai' || host.endsWith('.opencode.ai')) hostDefaultFastModel = 'deepseek-v4.1-flash';
+    else if (host === 'api.deepseek.com' || host.endsWith('.deepseek.com')) hostDefaultFastModel = 'deepseek-flash';
+  } catch { /* non-URL base: leave engine fallback */ }
   return {
-    baseUrl: (process.env.DEEPSEEK_BASE_URL || process.env.OPENAI_BASE_URL || 'https://api.deepseek.com').replace(/\/+$/, ''),
+    baseUrl,
     apiKey: process.env.DEEPSEEK_API_KEY || process.env.OPENAI_API_KEY || '',
+    fastModel: explicitFastModel || hostDefaultFastModel,
+    // Production parity (lib/memory-bridge.ts): the librarian/fast model must run
+    // with thinking disabled, while the main Reader keeps --reasoning-effort high.
+    disableThinking: true,
     embeddingBaseUrl: (process.env.EMBEDDING_BASE_URL || '').replace(/\/+$/, ''),
     embeddingApiKey: process.env.EMBEDDING_API_KEY || '',
     embeddingModel: process.env.EMBEDDING_MODEL || '',
@@ -294,6 +309,10 @@ async function callChatCompletion({
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
+          // OpenCode Go/Zen 需要稳定的会话头做路由与 KV 缓存亲和
+          ...(/(^|\.)opencode\.ai$/i.test(new URL(endpoint).hostname)
+            ? { 'x-opencode-session': `ses_lme_v2_${process.pid}` }
+            : {}),
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
@@ -759,6 +778,10 @@ async function runSingleDomain(opts) {
   const { domain } = opts;
   const runtimeCfg = resolveRuntimeConfig();
   const readerModel = opts.readerModel || process.env.LME_V2_READER_MODEL || 'deepseek-flash';
+  // For third-party OpenAI-compatible endpoints (e.g. SiliconFlow Qwen), the
+  // librarian cannot rely on gpt-4o-mini; reuse the reader model unless an
+  // explicit fast model was configured for this benchmark run.
+  if (!runtimeCfg.fastModel) runtimeCfg.fastModel = readerModel;
   const isQwenReader = /qwen/i.test(readerModel);
   const readerBaseUrl = (
     opts.readerBaseUrl

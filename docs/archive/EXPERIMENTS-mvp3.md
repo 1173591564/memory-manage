@@ -1,3 +1,5 @@
+> **[历史归档 · `mvp-3` 基线实验账本]** 本文档记录的是 `vnext` 重构前（`mvp-3` 基线）的全量公榜评测与消融数据，留作历史对照；最新架构规范请见 [../ARCHITECTURE.md](../ARCHITECTURE.md)。
+
 # 实验账本与基准评测报告（`v1 → v2 → v3 → v3.1 → v3.2 → v4 / mvp-3 → LME-V2`）
 
 > 本文档完整记录 `memory-manage` 从零起步演进到 `mvp-3`（Retrieval v4 + `detail_fts` + Verify Escape-Hatch）的全套**控制变量消融实验、中文十万级扩容曲线、ICLR 2025 `LongMemEval_S` 全 500 题多版本对照、以及 `LongMemEval-V2` Small & Medium 全量 422 题轨迹记忆评测与工程瓶颈复盘**。所有数据均来自真实模型与真实公榜全量实测。

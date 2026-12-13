@@ -14,9 +14,10 @@ import path from 'node:path';
 import { test } from 'node:test';
 import {
   hybridSearchChunks,
-  listBlockDetails,
+  listBlockAttachments,
   openStandaloneMemory,
-  readBlockDetail,
+  readBlockAttachment,
+  searchBlockAttachments,
 } from '../../dist/index.js';
 import {
   extractPageTitle,
@@ -159,13 +160,15 @@ test('ingest + mvp-3 standalone: synthetic trajectory L2 episodes + L3 cold deta
     assert.ok(hit.hits.length >= 1, 'FTS5 should hit ingested episode/detail_meta');
     assert.equal(hit.hits[0].sessionId, 'traj-demo-01');
 
-    // Open L3 cold detail on episode 2 and confirm lossless +$300.00 + [非实时] header
-    const detailsEp2 = listBlockDetails('traj-demo-01-a2');
-    assert.equal(detailsEp2.length, 1);
-    const cold = readBlockDetail(detailsEp2[0].id, { focus: 'SSD' });
+    // Open L3 cold attachment on episode 2 and confirm lossless +$300.00 + [附件原文] header
+    const attachmentsEp2 = listBlockAttachments('traj-demo-01-a2');
+    assert.equal(attachmentsEp2.length, 1);
+    const cold = readBlockAttachment(attachmentsEp2[0].id, { focus: 'SSD' });
     assert.ok(cold);
     assert.match(cold.text, /2TB NVMe SSD \[\+\$300\.00\]/);
-    assert.match(cold.text, /历史外部细节快照.*非实时/);
+    assert.match(cold.text, /附件原文/);
+    const attHits = searchBlockAttachments('SSD', { limit: 5 });
+    assert.ok(attHits.length >= 1, 'attachment_fts should find SSD');
   } finally {
     mem.close();
     await rm(tmpDir, { recursive: true, force: true });

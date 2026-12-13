@@ -1,7 +1,7 @@
 {
   "name": "memory-manage",
-  "version": "0.3.0",
-  "description": "Zero-runtime-dependency 4-tier long-term memory engine for LLM agents: Working Memory (L0) + Isolated User Profile (L1) + Deterministic Block(Q<->A) (L2) + Cold Details & Pure-FTS5 detail_fts (L3) + Hybrid FTS5/Int8 Vector/Reranker + Pure Librarian + Read-Only Verify Escape-Hatch.",
+  "version": "2.0.0",
+  "description": "Zero-runtime-dependency structured long-term memory engine for LLM agents: 4-table SQLite core (blocks, unified content/trigger/entity memoryIndex, cold blockAttachments, window-dedup turnRecalls), <200ms three-way deterministic recall, strict 7-field JSON injection, and 5 unified read-only tools.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

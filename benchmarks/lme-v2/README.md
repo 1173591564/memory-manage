@@ -45,7 +45,7 @@
 | **Small** *(100 轨迹/域)* | **73.70%** *(311/422)* | 69.54% / 77.33% | 81.63% / 55.47% | **74.09%** *(> Dev 69.44%)* | `5.26s` / `9.68s` | **`+10.96`** / **`+8.35`** | ~¥14.0 *(~¥0.033/q)* |
 | **Medium** *(500 轨迹/题)* | **68.48%** *(289/422)* | 66.50% / 70.22% | 76.87% / 49.22% | **69.17%** *(> Dev 61.11%)* | `5.79s` / `11.17s` | **`+10.03`** / **`+7.23`** | **¥15.28** *(¥0.0362/q)* |
 
-*注：官方基线固定使用 `Qwen/Qwen3.5-9B` 作 Reader；同上下文 Dev-36 控制变量对比下 `Qwen/Qwen3.5-9B` 单轮为 `41.7%`，详见 [docs/EXPERIMENTS.md](../../docs/EXPERIMENTS.md#6-轨迹记忆全量评测longmemeval-v2small--medium-full-422)。*
+*注：官方基线固定使用 `Qwen/Qwen3.5-9B` 作 Reader；同上下文 Dev-36 控制变量对比下 `Qwen/Qwen3.5-9B` 单轮为 `41.7%`，详见 [docs/EXPERIMENTS.md](../../docs/archive/EXPERIMENTS-mvp3.md#6-轨迹记忆全量评测longmemeval-v2small--medium-full-422)。*
 
 ---
 
@@ -53,25 +53,25 @@
 
 ```bash
 # 1. 零 API 离线单测（先编译 dist 再跑全部单测）
-npm --prefix packages/memory-manage test
+npm test
 
 # 2. 零 API Dry-Run（检查数据集、缓存状态与配置，不发起任何网络请求）
-node packages/memory-manage/benchmarks/lme-v2/run-lme-v2-small.mjs --tier small --dry-run
-node packages/memory-manage/benchmarks/lme-v2/run-lme-v2-small.mjs --tier medium --dry-run
+node benchmarks/lme-v2/run-lme-v2-small.mjs --tier small --dry-run
+node benchmarks/lme-v2/run-lme-v2-small.mjs --tier medium --dry-run
 
 # 3. 仅建 L2+L3 持久化索引缓存（可加 --skip-embed 纯 FTS5 零费用先建）
-node packages/memory-manage/benchmarks/lme-v2/run-lme-v2-small.mjs --tier small --ingest-only
-node packages/memory-manage/benchmarks/lme-v2/run-lme-v2-small.mjs --tier medium --ingest-only
+node benchmarks/lme-v2/run-lme-v2-small.mjs --tier small --ingest-only
+node benchmarks/lme-v2/run-lme-v2-small.mjs --tier medium --ingest-only
 
 # 4. 运行 Small / Medium 评测（推荐 --mode agentic --reader-verify --reasoning-effort high --resume）
-node packages/memory-manage/benchmarks/lme-v2/run-lme-v2-small.mjs \
+node benchmarks/lme-v2/run-lme-v2-small.mjs \
   --tier small --mode agentic --reader-verify --reasoning-effort high --concurrency 24 --recall-concurrency 12 --resume
 
-node packages/memory-manage/benchmarks/lme-v2/run-lme-v2-small.mjs \
+node benchmarks/lme-v2/run-lme-v2-small.mjs \
   --tier medium --mode agentic --reader-verify --reasoning-effort high --concurrency 24 --recall-concurrency 12 --resume
 
 # 5. 使用独立 Reader 端点与环境变量密钥（严禁在命令行直接传明文 API Key）
-node packages/memory-manage/benchmarks/lme-v2/run-lme-v2-small.mjs \
+node benchmarks/lme-v2/run-lme-v2-small.mjs \
   --tier small --mode agentic --reader-model Qwen/Qwen3.5-9B \
   --reader-base-url https://api.siliconflow.cn/v1 --reader-api-key-env EMBEDDING_API_KEY \
   --reader-enable-thinking --concurrency 8 --resume

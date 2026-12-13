@@ -16,10 +16,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
-  indexDetailMetaSlice,
   openStandaloneMemory,
   runVectorBackfillPass,
-  saveBlockDetail,
+  saveBlockAttachment,
 } from '../../dist/index.js';
 import {
   diffPrunedTrees,
@@ -276,7 +275,7 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
   });
 
   // Turn 0: Trajectory overview block (goal + visited page roadmap + outcome + final grounded action)
-  const u0 = mem.addNode(s.id, {
+  const u0 = mem.appendMessage(s.id, {
     id: `${traj.id}-u0`,
     parentId: null,
     role: 'user',
@@ -299,7 +298,7 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
   const lastMsgState = [...states].reverse().find(
     (st) => st._groundedAction?.fn === 'send_msg_to_user' || st._groundedAction?.fn === 'report_infeasible',
   );
-  const a0 = mem.addNode(s.id, {
+  const a0 = mem.appendMessage(s.id, {
     id: `${traj.id}-a0`,
     parentId: u0.id,
     role: 'assistant',
@@ -364,7 +363,7 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
     }
     const mainLandmarks = [...landmarkSet].slice(0, 24);
 
-    const uEp = mem.addNode(s.id, {
+    const uEp = mem.appendMessage(s.id, {
       id: `${traj.id}-u${ep.episodeIndex}`,
       parentId,
       role: 'user',
@@ -382,7 +381,7 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
       ? `[State Changes]\n${deltaSummaryLines.map((l) => `- ${l}`).join('\n').slice(0, 1400)}`
       : '';
 
-    const aEp = mem.addNode(s.id, {
+    const aEp = mem.appendMessage(s.id, {
       id: `${traj.id}-a${ep.episodeIndex}`,
       parentId: uEp.id,
       role: 'assistant',
@@ -398,34 +397,17 @@ export function ingestTrajectoryIntoMemory(mem, traj, baseTimestampMs) {
     parentId = aEp.id;
 
     if (hasTree && payload) {
-      const savedMeta = saveBlockDetail({
-        id: `dt-${traj.id}-ep${ep.episodeIndex}`,
+      const savedMeta = saveBlockAttachment({
+        id: `att-${traj.id}-ep${ep.episodeIndex}`,
         sessionId: s.id,
         blockId: aEp.id,
-        nodeId: aEp.id,
-        kind: 'tool_call',
-        toolName: 'browser_a11y_snapshot',
+        kind: 'tool_output',
         title: `Steps ${stepA}-${stepB} · ${ep.pageTitle}`.slice(0, 100),
         payload,
-        sourceCreatedAt: turnTs + 1,
+        createdAt: turnTs + 1,
         indexDeltaText: payload.delta_summary,
       });
       storedDetailBytes += savedMeta.bytes;
-
-      const oneLineDelta = deltaSummaryLines.join(' ; ').replace(/\s+/g, ' ').trim();
-      const receipt = oneLineDelta
-        ? `[页面变迁] ${ep.pageTitle} (${ep.urlShort}) | ${oneLineDelta}`.slice(0, 320)
-        : `[页面快照] ${ep.pageTitle} (${ep.urlShort}) | 主区: ${mainLandmarks.slice(0, 16).join(', ')}`.slice(0, 320);
-
-      indexDetailMetaSlice({
-        sessionId: s.id,
-        blockId: aEp.id,
-        nodeId: aEp.id,
-        title: sessionTitle,
-        turnIndex: ep.episodeIndex,
-        sourceCreatedAt: turnTs + 1,
-        content: receipt,
-      });
       detailCount += 1;
     }
   }
@@ -550,7 +532,7 @@ export async function ensureDomainMemory({
       throw new Error(`Expected ${haystackIds.length} trajectories for ${domain}, missing ${indexById.size}`);
     }
     if (!skipEmbed) {
-      mem.setConfig(runtimeConfig);
+      mem.updateConfig(runtimeConfig);
     }
     const rawTreeMB = Number((rawTreeChars / (1024 * 1024)).toFixed(2));
     const storedDetailMB = Number((storedDetailBytes / (1024 * 1024)).toFixed(2));

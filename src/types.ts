@@ -1,6 +1,10 @@
 /**
- * Shared domain types for memory-manage (zero runtime code).
- * Designed to stay structurally compatible with host chat trees and standalone SQLite storage.
+ * Shared domain types for memory-manage v2 (zero runtime code).
+ *
+ * Strictly aligned with docs/CONTRACT-V2.md:
+ *   - 4 core tables: blocks, memoryIndex, blockAttachments, turnRecalls
+ *   - Unified JSON injection contract: TurnMemoryContextPayload
+ *   - 5 unified read-only tools for the main LLM
  */
 
 export interface UrlCitation {
@@ -64,93 +68,54 @@ export interface MemoryCheckpoint {
   updatedAt: number;
 }
 
-export interface RecallItem {
-  chunkId: string;
-  sessionId: string;
-  sessionTitle: string;
-  nodeId: string | null;
-  blockId?: string | null;
-  turnIndex?: number | null;
-  kind: 'message' | 'memory' | 'surface';
-  snippet: string;
-  score: number;
-  matchType: 'fts' | 'vector' | 'hybrid' | 'memory';
-  sourceDate?: string;
-  sourceCreatedAt?: number;
-  section?: string;
-  reranked?: boolean;
-  rerankScore?: number;
-  supersededByBlockId?: string | null;
-}
+/* ---------- Core Table 1: blocks (8 columns) ---------- */
 
-export type BlockDetailKind = 'web_search' | 'tool_call' | 'mcp_tool' | 'attachment' | 'surface' | 'reasoning';
+/** 0 = pending async structural extraction, 1 = done, 2 = skipped (short greeting/ack) */
+export type BlockIndexedState = 0 | 1 | 2;
 
 export interface BlockRecord {
   id: string;
   sessionId: string;
   userNodeId: string | null;
   assistantNodeId: string | null;
-  turnIndex: number;
   isActive: boolean;
-  hasDetails: boolean;
-  detailSummary: string;
-  utilityBias?: number;
-  utilityCount?: number;
-  hubNoiseCount?: number;
-  lastHelpfulAt?: number | null;
-  supersededByBlockId?: string | null;
+  supersededBy: string | null;
+  indexed: BlockIndexedState;
   createdAt: number;
-  updatedAt: number;
 }
 
-export interface BlockDetailMeta {
+/* ---------- Core Table 2: memoryIndex (8 columns) ---------- */
+
+export type MemoryIndexKind = 'content' | 'trigger' | 'entity';
+
+export interface MemoryIndexRow {
+  id: string;
+  blockId: string;
+  sessionId: string;
+  kind: MemoryIndexKind;
+  text: string;
+  isActive: boolean;
+  vec: Uint8Array | null;
+  createdAt: number;
+}
+
+/* ---------- Core Table 3: blockAttachments (8 columns) ---------- */
+
+export type AttachmentKind = 'tool_output' | 'mcp_output' | 'web_search' | 'file' | 'surface';
+
+export interface BlockAttachmentMeta {
   id: string;
   sessionId: string;
   blockId: string;
-  nodeId: string | null;
-  kind: BlockDetailKind;
-  toolName: string;
+  kind: AttachmentKind;
   title: string;
   filePath: string;
   bytes: number;
-  sourceCreatedAt: number;
   createdAt: number;
 }
 
-export interface ReadBlockFullResult {
-  blockId: string;
-  sessionId: string;
-  sessionTitle: string;
-  turnIndex: number;
-  sourceDate: string;
-  part: 'all' | 'user' | 'assistant';
-  userChars: number;
-  assistantChars: number;
-  totalChars: number;
-  shownStart: number;
-  shownEnd: number;
-  hasMore: boolean;
-  nextOffset: number | null;
-  prevBlockId: string | null;
-  nextBlockId: string | null;
-  prevPreview?: string;
-  nextPreview?: string;
-  details: Array<{
-    id: string;
-    kind: BlockDetailKind;
-    toolName: string;
-    title: string;
-    bytes: number;
-    sourceDate: string;
-  }>;
-  text: string;
-  verifiedFull?: boolean;
-  matchQuery?: string;
-  totalMatches?: number;
-}
-
-export interface ReadBlockDetailResult {
-  meta: BlockDetailMeta;
+export interface ReadAttachmentResult {
+  meta: BlockAttachmentMeta;
   text: string;
   totalChars: number;
   shownStart: number;
@@ -162,14 +127,12 @@ export interface ReadBlockDetailResult {
   totalMatches?: number;
 }
 
-export interface BlockDetailSearchHit {
-  detailId: string;
+export interface BlockAttachmentSearchHit {
+  attachmentId: string;
   sessionId: string;
   sessionTitle: string;
   blockId: string;
-  nodeId: string | null;
-  kind: BlockDetailKind;
-  toolName: string;
+  kind: AttachmentKind;
   title: string;
   bytes: number;
   sourceDate: string;
@@ -181,73 +144,212 @@ export interface BlockDetailSearchHit {
   snippet: string;
 }
 
-export interface SessionBlockIndexEntry {
+/* ---------- Block Full Read & Timeline ---------- */
+
+export type ReadBlockPart = 'all' | 'user' | 'assistant' | 'reasoning';
+
+export interface ReadBlockFullResult {
   blockId: string;
-  turnIndex: number;
+  sessionId: string;
+  sessionTitle: string;
   sourceDate: string;
+  status: string;
+  part: ReadBlockPart;
   userChars: number;
   assistantChars: number;
-  userPreview: string;
-  assistantPreview: string;
-  hasDetails: boolean;
-  detailSummary: string;
-  detailIds: string[];
+  reasoningChars: number;
+  totalChars: number;
+  shownStart: number;
+  shownEnd: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+  prevBlockId: string | null;
+  nextBlockId: string | null;
+  prevPreview?: string;
+  nextPreview?: string;
+  attachments: Array<{
+    attachmentId: string;
+    kind: AttachmentKind;
+    title: string;
+    bytes: number;
+    sourceDate: string;
+  }>;
+  text: string;
+  verifiedFull?: boolean;
+  matchQuery?: string;
+  totalMatches?: number;
 }
 
-export type UserProfileCategory = 'preference' | 'equipment' | 'habit' | 'constraint' | 'identity' | 'project';
-
-export type ProfileFactStatus = 'active' | 'superseded' | 'forgotten';
-
-export interface ProfileFactHistoryEntry {
-  fact: string;
-  at: string;
-  sourceBlockId?: string | null;
-}
-
-export interface UserProfileFact {
-  id: string;
-  category: UserProfileCategory;
-  fact: string;
-  sourceSessionId: string | null;
-  sourceBlockId?: string | null;
-  pinned: boolean;
-  confidence: number;
-  status?: ProfileFactStatus;
-  supersededBy?: string | null;
-  history?: ProfileFactHistoryEntry[];
-  utilityBias?: number;
-  utilityCount?: number;
-  helpfulCount?: number;
-  lastHelpfulAt?: number | null;
+export interface TimelineBlockEntry {
+  blockId: string;
+  sessionId: string;
+  sessionTitle: string;
+  date: string;
   createdAt: number;
-  updatedAt: number;
+  status: string;
+  qPreview: string;
+  aPreview: string;
+  attachments: InjectedAttachmentRef[];
 }
 
-export interface ProfileRecallItem {
-  id: string;
-  category: UserProfileCategory;
-  fact: string;
-  sourceSessionId?: string | null;
-  sourceBlockId?: string | null;
-  pinned?: boolean;
-  score?: number;
-  status?: ProfileFactStatus;
+/* ---------- Core Table 4: turnRecalls & Structured JSON Injection ---------- */
+
+export type BlockTruncatedPart = false | 'q' | 'a' | 'qa';
+
+export interface InjectedAttachmentRef {
+  attachmentId: string;
+  kind: AttachmentKind;
+  title: string;
+}
+
+export interface InjectedMemoryBlock {
+  blockId: string;
+  date: string;
+  status: string;
+  q: string;
+  a: string;
+  truncated: BlockTruncatedPart;
+  attachments: InjectedAttachmentRef[];
+}
+
+export interface TurnMemoryContextPayload {
+  fetch: {
+    truncatedBlock: 'memory_read_block(blockId)';
+    attachment: 'memory_read_attachment(attachmentId)';
+  };
+  blocks: InjectedMemoryBlock[];
+}
+
+export interface TurnRecallRecord {
+  userNodeId: string;
+  sessionId: string;
+  blockIds: string[];
+  payload: TurnMemoryContextPayload;
+}
+
+/* ---------- Recall Diagnostics & UI Summary ---------- */
+
+export type RecallChannel = 'trigger' | 'content' | 'entity' | 'timeline';
+
+export interface RecallDebugHit {
+  blockId: string;
+  sessionId: string;
+  channels: RecallChannel[];
+  triggerScore?: number;
+  contentScore?: number;
+  rerankScore?: number;
+  matchedEntity?: string;
+  baseScore?: number;
+  learnedScore?: number;
+  utilityQ?: number;
+  protoContrast?: number;
+  features?: number[];
+}
+
+export type FeedbackLabel = 1 | -1 | 2;
+export type FeedbackReason = '' | 'irrelevant' | 'outdated' | 'tool_rescue';
+
+export interface RecallItem {
+  blockId: string;
+  sessionId: string;
+  sessionTitle: string;
+  nodeId: string | null;
+  snippet: string;
+  score: number;
+  matchType: 'trigger' | 'fts' | 'vector' | 'hybrid' | 'entity' | 'timeline';
+  sourceDate?: string;
+  sourceCreatedAt?: number;
+  reranked?: boolean;
+  rerankScore?: number;
   supersededBy?: string | null;
-  history?: ProfileFactHistoryEntry[];
-  utilityBias?: number;
+  /** v2.1 continual learning UI metadata */
+  baseScore?: number;
+  learnedScore?: number;
+  calibrated?: boolean;
+  utilityQ?: number;
+  wasMissed?: boolean;
+  hasImage?: boolean;
+  attachmentsCount?: number;
+  feedback?: FeedbackLabel | null;
+  feedbackReason?: FeedbackReason;
 }
 
-export interface RecallTraceStep {
-  round: number;
-  tool: 'search_history' | 'read_session' | 'read_detail' | 'search_details';
-  query?: string;
-  dateFrom?: string;
-  dateTo?: string;
-  sessionId?: string;
-  blockId?: string;
-  detailId?: string;
-  hitCount: number;
+/* ---------- v2.1 Multimodal Inputs & Continual Learning ---------- */
+
+export type EmbedInput = string | { text?: string; image?: string };
+export type RerankQuery = string | { text?: string; image?: string };
+export type RerankDoc = string | { text?: string; image?: string };
+
+export interface MemoryFeedbackRecord {
+  id: string;
+  userNodeId: string;
+  sessionId: string;
+  blockId: string;
+  queryText: string;
+  qVec: Uint8Array | null;
+  features: number[];
+  baseScore: number;
+  label: FeedbackLabel | null;
+  reason: FeedbackReason;
+  wasMissed: boolean;
+  createdAt: number;
+  labeledAt: number;
 }
+
+export interface RecallExposureSnapshot {
+  blockId: string;
+  sessionId: string;
+  baseScore: number;
+  features: number[];
+  injected: boolean;
+}
+
+export interface ConfusionMatrixMetrics {
+  tp: number;
+  fp: number;
+  fn: number;
+  tn: number;
+  tpr: number;
+  fpr: number;
+  precision: number;
+  f15: number;
+  mcc: number;
+  auc: number;
+  pairwiseAcc: number | null;
+}
+
+export type LearnerTier = 0 | 1 | 2;
+
+export interface LearnerStatus {
+  tier: LearnerTier;
+  activeModel: 'baseline' | 'linear_bayes' | 'residual_mlp';
+  alpha: number;
+  gateThreshold: number;
+  labeledCount: number;
+  posCount: number;
+  negCount: number;
+  outdatedCount: number;
+  toolRescueCount: number;
+  totalExposures: number;
+  toolRescueRate: number;
+  lastTrainedAt: number;
+  promoted: boolean;
+  rejectReason?: string;
+  baselineMetrics: ConfusionMatrixMetrics | null;
+  learnedMetrics: ConfusionMatrixMetrics | null;
+  nextTierThreshold: number;
+}
+
+export interface ChatNodeFileLike {
+  name?: string;
+  fileId?: string;
+  purpose?: string;
+  isImage?: boolean;
+  image?: string;
+  [k: string]: unknown;
+}
+
+/* ---------- Host Chat Tree & Events ---------- */
 
 export interface ChatNode {
   id: string;
@@ -273,9 +375,6 @@ export interface ChatSession {
   createdAt: number;
   updatedAt: number;
   leafId: string | null;
-  hermesId?: string | null;
-  hermesGen?: number | null;
-  deepSeedPending?: boolean | null;
 }
 
 export interface SessionTree extends ChatSession {

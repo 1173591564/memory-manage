@@ -1,16 +1,19 @@
 /**
- * 可选 Cross-Encoder Reranker 客户端（Retrieval v2 · R2/R3）。
+ * Multimodal + Cross-Encoder Reranker client (v2.1).
  *
- * 设计契约：
- *   - 零配置默认停用；配好后「侧栏搜索 + 跨会话 RAG」共用精排；
- *   - 标准 `/rerank` 接口（兼容硅基流动 BAAI/bge-reranker-v2-m3、Jina、Cohere、Xinference、vLLM）；
- *   - 同源密钥自动复用：当 `rerankBaseUrl` 与 `embeddingBaseUrl` 同 origin 且 `rerankApiKey` 留空时，
- *     自动复用 `embeddingApiKey`，免重复填写；
- *   - 12 秒超时 + 全异常降级（fail-open 返回 null），永不阻断搜索或聊天主链路。
+ * Supports:
+ *   - OpenAI / SiliconFlow / Jina / Cohere `/rerank` (`Qwen/Qwen3-VL-Reranker-8B`, `Qwen/Qwen3-Reranker-8B`, `BAAI/bge-reranker-v2-m3`);
+ *   - Alibaba Cloud DashScope native `/api/v1/services/rerank/text-rerank/text-rerank` (`qwen3-vl-rerank`, `qwen3-rerank`);
+ *   - Multimodal query/document payloads (`string | { text?: string; image?: string }`) on VL rerankers,
+ *     gracefully extracting plain text on text-only rerankers;
+ *   - Same-origin API Key auto-reuse with Embedding;
+ *   - 12s timeout + fail-open degradation to RRF on error.
  */
 import { getConfig, sameOriginUrl } from './host.js';
 import { errorMessage, isAbortError } from './errors.js';
 import { isLocalUrl, resolveEndpointUrl } from './utils.js';
+import { isDashScopeNativeUrl } from './embeddings.js';
+import type { RerankDoc, RerankQuery } from './types.js';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 
@@ -19,6 +22,12 @@ export interface RerankConfig {
   apiKey: string;
   model: string;
   keyReused?: boolean;
+}
+
+/** Detect whether the configured reranker model accepts visual/multimodal inputs. */
+export function isMultimodalRerankModel(model?: string | null): boolean {
+  const m = String(model ?? getConfig().rerankModel ?? '').trim();
+  return /(?:qwen\d*[-_.]?vl[-_.]?rerank|multimodal[-_.]?rerank)/i.test(m);
 }
 
 /** 解析生效的 Reranker 配置（支持同源留空自动复用 Embedding Key） */
@@ -49,9 +58,38 @@ export interface RerankResultItem {
   score: number;
 }
 
+function resolveDashScopeRerankUrl(baseUrl: string): string {
+  const clean = baseUrl.replace(/\/+$/, '');
+  if (/\/text-rerank$/i.test(clean)) return clean;
+  if (/\/api\/v1$/i.test(clean)) return `${clean}/services/rerank/text-rerank/text-rerank`;
+  return `${clean}/api/v1/services/rerank/text-rerank/text-rerank`;
+}
+
+function toWireQuery(query: RerankQuery, allowImage: boolean): string | Record<string, string> {
+  if (typeof query === 'string') return String(query || '').slice(0, 2000);
+  const text = typeof query?.text === 'string' && query.text.trim() ? query.text.slice(0, 2000) : '';
+  const img = allowImage && typeof query?.image === 'string' ? query.image.trim() : '';
+  const validImg = img && (/^data:image\//i.test(img) || /^https?:\/\//i.test(img)) ? img : '';
+  if (validImg) {
+    return text ? { text, image: validImg } : { image: validImg };
+  }
+  return text || ' ';
+}
+
+function toWireDoc(doc: RerankDoc, allowImage: boolean): string | Record<string, string> {
+  if (typeof doc === 'string') return String(doc || '').slice(0, 3000);
+  const text = typeof doc?.text === 'string' && doc.text.trim() ? doc.text.slice(0, 3000) : '';
+  const img = allowImage && typeof doc?.image === 'string' ? doc.image.trim() : '';
+  const validImg = img && (/^data:image\//i.test(img) || /^https?:\/\//i.test(img)) ? img : '';
+  if (validImg) {
+    return text ? { text, image: validImg } : { image: validImg };
+  }
+  return text || ' ';
+}
+
 async function callRerankRaw(
-  query: string,
-  documents: string[],
+  query: RerankQuery,
+  documents: RerankDoc[],
   opts?: { config?: Partial<RerankConfig>; topN?: number; timeoutMs?: number; signal?: AbortSignal },
 ): Promise<{ items: RerankResultItem[]; model: string; keyReused: boolean }> {
   const c = getRerankConfig(opts?.config);
@@ -70,18 +108,33 @@ async function callRerankRaw(
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (c.apiKey) headers.Authorization = `Bearer ${c.apiKey}`;
-    const body = {
-      model: c.model,
-      query: String(query || '').slice(0, 2000),
-      documents: documents.map((d) => String(d || '').slice(0, 3000)),
-      top_n: Math.min(documents.length, Math.max(1, opts?.topN || documents.length)),
-      return_documents: false,
-    };
-    const endpoint = resolveEndpointUrl(c.baseUrl, 'rerank', /\/reranks?$/i);
+    const allowImage = isMultimodalRerankModel(c.model);
+    const dashNative = isDashScopeNativeUrl(c.baseUrl);
+    const wireQuery = toWireQuery(query, allowImage);
+    const wireDocs = documents.map((d) => toWireDoc(d, allowImage));
+    const topN = Math.min(documents.length, Math.max(1, opts?.topN || documents.length));
+
+    const endpoint = dashNative
+      ? resolveDashScopeRerankUrl(c.baseUrl)
+      : resolveEndpointUrl(c.baseUrl, 'rerank', /\/reranks?$/i);
+
+    const body = dashNative
+      ? {
+          model: c.model,
+          input: { query: wireQuery, documents: wireDocs },
+          parameters: { top_n: topN, return_documents: false },
+        }
+      : {
+          model: c.model,
+          query: wireQuery,
+          documents: wireDocs,
+          top_n: topN,
+          return_documents: false,
+        };
+
     const bodyText = JSON.stringify(body);
     const deadline = Date.now() + timeoutMs;
 
-    // 对免费档/网关偶发 429/502/503/504 在剩余超时预算内做最多 2 次退避重试
     let res: Response | null = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       res = await fetch(endpoint, {
@@ -111,8 +164,13 @@ async function callRerankRaw(
     const json = (await res.json()) as {
       results?: Array<{ index?: number; relevance_score?: number; score?: number }>;
       data?: Array<{ index?: number; relevance_score?: number; score?: number }>;
+      output?: { results?: Array<{ index?: number; relevance_score?: number; score?: number }> };
     };
-    const list = Array.isArray(json?.results) ? json.results : (Array.isArray(json?.data) ? json.data : null);
+    const list = Array.isArray(json?.results)
+      ? json.results
+      : (Array.isArray(json?.output?.results)
+        ? json.output.results
+        : (Array.isArray(json?.data) ? json.data : null));
     if (!list) {
       throw new Error('Reranker 响应缺少 results/data 列表');
     }
@@ -145,8 +203,8 @@ async function callRerankRaw(
  * 生产检索调用（fail-open）：超时或异常时打印精简告警并返回 null，调用方无缝回退 RRF。
  */
 export async function rerankDocuments(
-  query: string,
-  documents: string[],
+  query: RerankQuery,
+  documents: RerankDoc[],
   opts?: { topN?: number; timeoutMs?: number; signal?: AbortSignal },
 ): Promise<RerankResultItem[] | null> {
   if (!rerankConfigured() || !documents.length) return null;
@@ -159,7 +217,7 @@ export async function rerankDocuments(
   }
 }
 
-/** 供设置页「测试 Reranker」使用，返回耗时、模型与是否复用 Embedding Key */
+/** 供设置页「测试 Reranker」使用，返回耗时、模型、多模态能力与是否复用 Embedding Key */
 export async function testRerankConnection(override?: Partial<RerankConfig>) {
   const t0 = Date.now();
   const res = await callRerankRaw(
@@ -174,6 +232,7 @@ export async function testRerankConnection(override?: Partial<RerankConfig>) {
   return {
     ok: true,
     model: res.model,
+    multimodal: isMultimodalRerankModel(res.model),
     ms: Date.now() - t0,
     topIndex: top ? top.index : -1,
     topScore: top ? Number(top.score.toFixed(4)) : 0,

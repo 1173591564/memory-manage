@@ -1,8 +1,8 @@
 /**
- * Host dependency-injection contract for memory-manage.
+ * Host dependency-injection contract for memory-manage v2.
  *
  * The engine never imports host-specific singletons (ORM, sessions, config, surfaces, usage).
- * Hosts (such as Workbot, standalone SQLite runner, CLI, or MCP servers) inject capabilities once
+ * Hosts (Workbot, standalone SQLite runner, CLI, MCP servers) inject capabilities once
  * via `configureMemoryHost(host)`.
  */
 import type {
@@ -40,15 +40,30 @@ export interface MemoryDb {
 export interface MemoryRuntimeConfig {
   apiKey?: string;
   baseUrl?: string;
+  /** Default fast non-thinking LLM model for async structural extraction & L0 compaction. */
+  fastModel?: string;
+  /** Explicitly send `thinking: { type: 'disabled' }` for models supporting thinking toggle. */
+  disableThinking?: boolean;
+  /** Optional extra HTTP headers merged into LLM & Embedding requests. */
+  extraHeaders?: Record<string, string>;
   embeddingBaseUrl?: string;
   embeddingApiKey?: string;
   embeddingModel?: string;
+  /** Optional Matryoshka (MRL) output dimension for Qwen3 / OpenAI embedding models (default 1024 for Qwen3). */
+  embeddingDimension?: number;
   rerankBaseUrl?: string;
   rerankApiKey?: string;
   rerankModel?: string;
-  agenticRecall?: boolean;
-  profileAutoExtract?: boolean;
-  feedbackLearning?: boolean;
+  /** Model-agnostic recall gate floor for content Cross-Encoder reranker scores (default 0.15). */
+  rerankFloor?: number;
+  /** Model-agnostic recall gate floor for content vector cosine similarity (default 0.45). */
+  vectorFloor?: number;
+  /** Relative drop ratio from Top-1 score for admitting secondary content hits (default 0.35). */
+  relativeDropRatio?: number;
+  /** Cosine threshold for query-to-query trigger recall without lexical overlap (default 0.62). */
+  triggerVectorFloor?: number;
+  /** Whether async entity+trigger structural extraction runs automatically after turns (default true). */
+  structAutoExtract?: boolean;
   autoCompact?: boolean;
   autoCompactThreshold?: number;
 }
@@ -63,7 +78,8 @@ export interface MemoryHost {
   exportSessions(): SessionTree[];
   pathOf(session: SessionTree, upToId?: string | null): ChatNode[];
   updateSession?(id: string, patch: Record<string, unknown>): unknown;
-  bumpHermesFloor?(sessionId: string, minGen: number): void;
+  /** Generic optional hook invoked after a working-memory compaction checkpoint is committed. */
+  onCompactionCommitted?(sessionId: string, checkpointId: string): void;
   onSessionChange?(fn: (evt: SessionChangeEvent) => void): void;
   onSessionDrop?(fn: (sessionId: string) => void): void;
   onSurfaceChange?(fn: (evt: SurfaceChangeEvent) => void): void;
@@ -138,8 +154,8 @@ export function updateSession(id: string, patch: Record<string, unknown>): unkno
   return getMemoryHost().updateSession?.(id, patch);
 }
 
-export function bumpHermesFloor(sessionId: string, minGen: number): void {
-  getMemoryHost().bumpHermesFloor?.(sessionId, minGen);
+export function notifyCompactionCommitted(sessionId: string, checkpointId: string): void {
+  getMemoryHost().onCompactionCommitted?.(sessionId, checkpointId);
 }
 
 export function onSessionChange(fn: (evt: SessionChangeEvent) => void): void {

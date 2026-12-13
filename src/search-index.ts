@@ -1,956 +1,761 @@
 /**
- * 写穿透搜索索引维护（SQLite FTS5 + Int8 向量池 + 活跃分支列 + 后台 O(N) 限流向量化）。
+ * Unified write-through search index for `memoryIndex` + `memory_fts` (CONTRACT-V2 §3.2 & §4.1).
  *
- * Retrieval v2 不变式：
- *   - 文本/FTS5 索引同步实时更新（毫秒级），每块拼装 Contextual Prefix（标题·日期·章节）并
- *     使用 1600 两阶段分词与 128 块章节分块，彻底消除长文尾段与块尾失明；
- *   - `isActive` 与 `vectorSlab` 随会话 `branch_changed` 同步写穿透，隐藏旧分支永不泄出；
- *   - 向量化按对称 Int8 量化落盘（体积 -75%）并同步更新内存连续向量池，SQLite 下走索引分批查询
- *     彻底消除旧版每 16 块全表扫描的 O(N²) 瓶颈。
+ * Single derived index table holding all 3 orthogonal index kinds:
+ *   - `content`: ~560-char dialogue slices (FTS5 + Int8 contentSlab)
+ *   - `trigger`: query-space future-scenario cues (FTS5 + isolated Int8 triggerSlab)
+ *   - `entity`:  normalized high-specificity entity names (B-tree index only, zero FTS5/vector)
+ *
+ * Also maintains a lightweight in-memory entity dictionary with session document frequency (DF)
+ * for `<1ms` entity matching and the `>30%` IDF circuit breaker.
  */
-import crypto from 'node:crypto';
-import { getDb, getMemoryHost, loadSurfaces } from './host.js';
+import { getDb, getMemoryHost, exportSessions, getSession, onSessionChange, onSessionDrop, onSurfaceChange, pathOf } from './host.js';
 import { errorMessage } from './errors.js';
 import { buildContextualPrefix, chunkTextWithMeta, tokenizeForIndex } from './tokenizer.js';
-import { activeEmbeddingKey, embeddingConfigured, embedTexts, quantizeInt8 } from './embeddings.js';
-import { getRerankConfig, rerankConfigured } from './reranker.js';
-import { vectorSlab } from './vector-slab.js';
-import { formatWorkingMemoryForPrompt, hasMemoryContent, listSessionCheckpoints, onMemoryChange } from './memory.js';
-import { exportSessions, getSession, onSessionChange, onSessionDrop, pathOf } from './host.js';
 import {
-  backfillDetailFts,
-  removeNodeDetails,
-  removeSessionDetails,
-  saveBlockDetail,
+  activeEmbeddingKey,
+  embeddingConfigured,
+  embedInputs,
+  getEmbeddingConfig,
+  isMultimodalEmbeddingModel,
+  packInt8Vec,
+} from './embeddings.js';
+import { getRerankConfig, isMultimodalRerankModel, rerankConfigured } from './reranker.js';
+import { deleteFeedbackForSession, deleteFeedbackForUserNodes, ensureFeedbackSchema } from './feedback-store.js';
+import { getStoredVecModel, setStoredVecModel, vectorSlab } from './vector-slab.js';
+import {
+  backfillAttachmentFts,
+  ensureBlockStoreSchema,
+  getBlock,
+  removeNodesCascade,
+  removeSessionCascade,
+  saveBlockAttachment,
   syncSessionBlocks,
 } from './block-store.js';
-import { onSurfaceChange } from './host.js';
-import type { SurfaceLike as StoredSurface } from './types.js';
-import type { ChatNode, MemoryCheckpoint, SessionTree } from './types.js';
+import type { MemoryDb } from './host.js';
+import type { BlockRecord, ChatNode, ChatNodeFileLike, EmbedInput, MemoryIndexKind, SessionTree } from './types.js';
 
-const INDEX_FORMAT_VERSION = 'v2';
-
-export interface StoredSearchChunk {
-  id: string;
-  sessionId: string;
-  nodeId: string | null;
-  blockId?: string | null;
-  turnIndex?: number | null;
-  sliceType?: string | null;
-  kind: 'message' | 'memory' | 'surface';
-  role: string | null;
-  title: string;
-  section?: string | null;
-  chunkIndex?: number | null;
-  sourceCreatedAt?: number | null;
-  isActive?: boolean | number | null;
-  content: string;
-  tokens: string;
-  contentHash: string;
-  vecModel: string | null;
-  vecDim: number | null;
-  vecCodec?: string | null;
-  vecScale?: number | null;
-  vec: Uint8Array | null;
-  updatedAt: number;
+/** Extract the first inline image data URI (if any) from a user ChatNode's files list. */
+export function extractNodeFirstImage(node?: ChatNode | null): { image: string; name: string } | null {
+  const files = node?.files;
+  if (!Array.isArray(files) || !files.length) return null;
+  for (const raw of files) {
+    const f = raw as ChatNodeFileLike;
+    if (!f || typeof f !== 'object') continue;
+    const img = typeof f.image === 'string' ? f.image.trim() : '';
+    if (img && (/^data:image\//i.test(img) || /^https?:\/\//i.test(img))) {
+      return { image: img, name: String(f.name || 'image').slice(0, 120) };
+    }
+  }
+  return null;
 }
 
-function hashOf(title: string, section: string, content: string): string {
-  return crypto
-    .createHash('sha256')
-    .update(`${INDEX_FORMAT_VERSION}\n${title}\n${section}\n${content}`)
-    .digest('hex')
-    .slice(0, 16);
-}
+const memoryFtsReadyDbs = new WeakSet<object>();
+const wiredHosts = new WeakSet<object>();
 
-function getChunkRowId(chunkId: string): number | null {
-  const db = getDb();
-  if (db.kind !== 'sqlite' || !db.queryRaw) return null;
-  const rows = db.queryRaw('SELECT rowid FROM searchChunks WHERE id = ? LIMIT 1', chunkId) as Array<{ rowid: number }>;
-  return rows.length && typeof rows[0].rowid === 'number' ? rows[0].rowid : null;
-}
-
-function syncFtsRow(
-  chunkId: string,
-  sessionId: string,
-  titleTok: string,
-  contentTok: string,
-  opts?: { isNew?: boolean },
-): void {
-  const db = getDb();
-  if (db.kind !== 'sqlite' || !db.runRaw || !db.queryRaw) return;
+export function ensureMemoryIndexSchema(db: MemoryDb = getDb()): boolean {
+  if (db.kind !== 'sqlite' || !db.exec || !db.runRaw || !db.queryRaw) return false;
+  if (memoryFtsReadyDbs.has(db as unknown as object)) return true;
   try {
-    const rowid = getChunkRowId(chunkId);
-    if (!opts?.isNew) {
-      if (rowid !== null) {
-        const aligned = db.queryRaw('SELECT 1 FROM search_fts WHERE rowid = ? AND chunk_id = ? LIMIT 1', rowid, chunkId) as unknown[];
-        if (aligned.length) db.runRaw('DELETE FROM search_fts WHERE rowid = ?', rowid);
-        else db.runRaw('DELETE FROM search_fts WHERE chunk_id = ?', chunkId);
-      } else {
-        db.runRaw('DELETE FROM search_fts WHERE chunk_id = ?', chunkId);
-      }
-    }
-    if (rowid !== null) {
-      // 若老 v3 库中该 rowid 已被错位行占用，退回自增 rowid 避免主键冲突
-      const occupied = db.queryRaw('SELECT 1 FROM search_fts WHERE rowid = ? LIMIT 1', rowid) as unknown[];
-      if (!occupied.length) {
-        db.runRaw(
-          'INSERT INTO search_fts (rowid, chunk_id, session_id, title_tok, content_tok) VALUES (?, ?, ?, ?, ?)',
-          rowid,
-          chunkId,
-          sessionId,
-          titleTok,
-          contentTok,
-        );
-        return;
-      }
-    }
-    db.runRaw(
-      'INSERT INTO search_fts (chunk_id, session_id, title_tok, content_tok) VALUES (?, ?, ?, ?)',
-      chunkId,
-      sessionId,
-      titleTok,
-      contentTok,
+    db.exec(
+      "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(index_id UNINDEXED, block_id UNINDEXED, session_id UNINDEXED, kind UNINDEXED, tokens, tokenize='unicode61 remove_diacritics 2')",
     );
-  } catch (err) {
-    console.warn('[search-index] 同步 FTS5 行失败：', errorMessage(err));
+    memoryFtsReadyDbs.add(db as unknown as object);
+    return true;
+  } catch {
+    return false;
   }
 }
 
-function deleteFtsByChunkId(chunkId: string, knownRowId?: number | null): void {
+export function syncMemoryFtsRow(
+  indexId: string,
+  blockId: string,
+  sessionId: string,
+  kind: 'content' | 'trigger',
+  text: string,
+  opts?: { isNew?: boolean; extraPrefix?: string },
+): void {
   const db = getDb();
-  if (db.kind !== 'sqlite' || !db.runRaw || !db.queryRaw) return;
+  if (!ensureMemoryIndexSchema(db) || !db.runRaw) return;
   try {
-    const rowid = knownRowId !== undefined ? knownRowId : getChunkRowId(chunkId);
-    if (rowid !== null) {
-      const aligned = db.queryRaw('SELECT 1 FROM search_fts WHERE rowid = ? AND chunk_id = ? LIMIT 1', rowid, chunkId) as unknown[];
-      if (aligned.length) {
-        db.runRaw('DELETE FROM search_fts WHERE rowid = ?', rowid);
-        return;
-      }
+    const source = opts?.extraPrefix ? `${opts.extraPrefix}\n${text}` : text;
+    const tokens = tokenizeForIndex(source, kind === 'trigger' ? 240 : 1600);
+    if (!opts?.isNew) {
+      db.runRaw('DELETE FROM memory_fts WHERE index_id = ?', indexId);
     }
-    db.runRaw('DELETE FROM search_fts WHERE chunk_id = ?', chunkId);
-  } catch { /* ignore */ }
+    if (tokens) {
+      db.runRaw(
+        'INSERT INTO memory_fts (index_id, block_id, session_id, kind, tokens) VALUES (?, ?, ?, ?, ?)',
+        indexId,
+        blockId,
+        sessionId,
+        kind,
+        tokens,
+      );
+    }
+  } catch (err) {
+    console.warn('[memory-index] FTS5 同步失败：', errorMessage(err));
+  }
 }
 
-function deleteFtsBySessionId(sessionId: string): void {
+export function deleteMemoryFtsByIndexId(indexId: string): void {
   const db = getDb();
-  if (db.kind !== 'sqlite' || !db.runRaw) return;
+  if (!ensureMemoryIndexSchema(db) || !db.runRaw) return;
   try {
-    db.runRaw('DELETE FROM search_fts WHERE session_id = ?', sessionId);
+    db.runRaw('DELETE FROM memory_fts WHERE index_id = ?', indexId);
   } catch { /* ignore */ }
 }
 
-function upsertChunk(rec: {
-  id: string;
-  sessionId: string;
-  nodeId: string | null;
-  blockId?: string | null;
-  turnIndex?: number | null;
-  sliceType?: string | null;
-  kind: 'message' | 'memory' | 'surface';
-  role: string | null;
-  title: string;
-  section: string;
-  chunkIndex: number;
-  sourceCreatedAt: number;
-  isActive: boolean;
-  content: string;
-  skipLookup?: boolean;
-}): boolean {
+export function deleteMemoryFtsByBlockAndKind(blockId: string, kind?: MemoryIndexKind): void {
   const db = getDb();
-  const contentHash = hashOf(rec.title, rec.section, rec.content);
-  const existing = rec.skipLookup ? null : (db.get('searchChunks', { id: rec.id }) as StoredSearchChunk | null);
-  if (existing && existing.contentHash === contentHash && existing.tokens) {
-    const prevActive = existing.isActive !== false && existing.isActive !== 0;
-    const prevSourceTs = Number(existing.sourceCreatedAt || 0);
-    const nextBlockId = rec.blockId ?? existing.blockId ?? null;
-    const nextTurnIdx = rec.turnIndex !== undefined ? rec.turnIndex : (existing.turnIndex ?? null);
-    const nextSliceType = rec.sliceType ?? existing.sliceType ?? null;
-    if (
-      prevActive !== rec.isActive
-      || (rec.sourceCreatedAt > 0 && prevSourceTs !== rec.sourceCreatedAt)
-      || (existing.blockId ?? null) !== nextBlockId
-      || (existing.turnIndex ?? null) !== nextTurnIdx
-      || (existing.sliceType ?? null) !== nextSliceType
-    ) {
-      db.update('searchChunks', { id: rec.id }, {
-        isActive: rec.isActive,
-        sourceCreatedAt: rec.sourceCreatedAt,
-        blockId: nextBlockId,
-        turnIndex: nextTurnIdx,
-        sliceType: nextSliceType,
+  if (!ensureMemoryIndexSchema(db) || !db.runRaw) return;
+  try {
+    if (kind) {
+      db.runRaw('DELETE FROM memory_fts WHERE block_id = ? AND kind = ?', blockId, kind);
+    } else {
+      db.runRaw('DELETE FROM memory_fts WHERE block_id = ?', blockId);
+    }
+  } catch { /* ignore */ }
+}
+
+/* ---------- In-Memory Entity Dictionary Cache (for <1ms entity detection + IDF breaker) ---------- */
+
+export interface EntityDictStats {
+  totalSessions: number;
+  /** Map of normalized entity -> number of distinct active sessions containing it */
+  sessionDfByEntity: Map<string, number>;
+  /** Entities sorted longest-first for greedy substring matching */
+  entitiesByLenDesc: string[];
+}
+
+let cachedEntityDictDb: object | null = null;
+let cachedEntityDict: EntityDictStats | null = null;
+
+export function invalidateEntityDictionary(): void {
+  cachedEntityDictDb = null;
+  cachedEntityDict = null;
+}
+
+export function getEntityDictionary(): EntityDictStats {
+  const db = getDb();
+  const ref = db as unknown as object;
+  if (cachedEntityDict && cachedEntityDictDb === ref) return cachedEntityDict;
+
+  const sessionSetByEntity = new Map<string, Set<string>>();
+  const allActiveSessions = new Set<string>();
+
+  if (db.kind === 'sqlite' && db.queryRaw) {
+    const sessRows = db.queryRaw('SELECT DISTINCT sessionId FROM blocks WHERE isActive = 1') as Array<{ sessionId: string }>;
+    for (const r of sessRows) if (r.sessionId) allActiveSessions.add(r.sessionId);
+
+    const entRows = db.queryRaw(
+      "SELECT text, sessionId FROM memoryIndex WHERE kind = 'entity' AND isActive = 1",
+    ) as Array<{ text: string; sessionId: string }>;
+    for (const r of entRows) {
+      if (!r.text || !r.sessionId) continue;
+      let s = sessionSetByEntity.get(r.text);
+      if (!s) {
+        s = new Set<string>();
+        sessionSetByEntity.set(r.text, s);
+      }
+      s.add(r.sessionId);
+    }
+  } else {
+    const blocks = (db.all('blocks') as Array<Record<string, unknown>>) || [];
+    for (const b of blocks) {
+      if (b.isActive !== 0 && b.isActive !== false && b.sessionId) allActiveSessions.add(String(b.sessionId));
+    }
+    const rows = (db.all('memoryIndex') as Array<Record<string, unknown>>) || [];
+    for (const r of rows) {
+      if (r.kind !== 'entity' || r.isActive === 0 || r.isActive === false) continue;
+      const text = String(r.text || '');
+      const sid = String(r.sessionId || '');
+      if (!text || !sid) continue;
+      let s = sessionSetByEntity.get(text);
+      if (!s) {
+        s = new Set<string>();
+        sessionSetByEntity.set(text, s);
+      }
+      s.add(sid);
+    }
+  }
+
+  const sessionDfByEntity = new Map<string, number>();
+  for (const [ent, set] of sessionSetByEntity.entries()) {
+    sessionDfByEntity.set(ent, set.size);
+  }
+  const entitiesByLenDesc = [...sessionDfByEntity.keys()].sort((a, b) => b.length - a.length);
+
+  cachedEntityDictDb = ref;
+  cachedEntityDict = {
+    totalSessions: Math.max(allActiveSessions.size, 1),
+    sessionDfByEntity,
+    entitiesByLenDesc,
+  };
+  return cachedEntityDict;
+}
+
+/* ---------- Phase 1 Sync Write-Through: Content Slicing for Blocks ---------- */
+
+/** Replace `kind='content'` slices for a single Block (preserves `trigger` & `entity` rows untouched). */
+export function indexBlockContent(
+  session: SessionTree,
+  block: BlockRecord,
+  nodeById?: Map<string, ChatNode>,
+): boolean {
+  const db = getDb();
+  ensureMemoryIndexSchema(db);
+  const map = nodeById || new Map((session.nodes || []).map((n) => [n.id, n]));
+  const uNode = block.userNodeId ? map.get(block.userNodeId) : undefined;
+  const aNode = block.assistantNodeId ? map.get(block.assistantNodeId) : undefined;
+  const uText = uNode ? String(uNode.content || '').trim() : '';
+  const aText = aNode ? String(aNode.content || '').trim() : '';
+  const firstImg = extractNodeFirstImage(uNode);
+
+  const parts: Array<{ id: string; prefix: string; text: string }> = [];
+  let cntIdx = 0;
+  if (uText) {
+    for (const ch of chunkTextWithMeta(uText)) {
+      parts.push({
+        id: `cnt:${block.id}:${cntIdx++}`,
+        prefix: buildContextualPrefix({ title: session.title || '', section: ch.section, sourceCreatedAt: block.createdAt }),
+        text: ch.content,
       });
+    }
+  }
+  if (aText) {
+    for (const ch of chunkTextWithMeta(aText)) {
+      parts.push({
+        id: `cnt:${block.id}:${cntIdx++}`,
+        prefix: buildContextualPrefix({ title: session.title || '', section: ch.section, sourceCreatedAt: block.createdAt }),
+        text: ch.content,
+      });
+    }
+  }
+  if (firstImg) {
+    parts.push({
+      id: `img:${block.id}:0`,
+      prefix: buildContextualPrefix({ title: session.title || '', section: '图片附件', sourceCreatedAt: block.createdAt }),
+      text: `[图片] ${firstImg.name}${uText ? ` · ${uText.slice(0, 120)}` : ''}`,
+    });
+  }
+
+  // Compare with existing content rows for this block to skip redundant vector drops
+  let existingRows: Array<{ id: string; text: string; isActive: number | boolean; vec: unknown }> = [];
+  if (db.kind === 'sqlite' && db.queryRaw) {
+    existingRows = db.queryRaw(
+      "SELECT id, text, isActive, vec FROM memoryIndex WHERE blockId = ? AND kind = 'content' ORDER BY id ASC",
+      block.id,
+    ) as Array<{ id: string; text: string; isActive: number | boolean; vec: unknown }>;
+  } else {
+    existingRows = ((db.all('memoryIndex', { blockId: block.id }) as Array<Record<string, unknown>>) || [])
+      .filter((r) => r.kind === 'content')
+      .map((r) => ({
+        id: String(r.id),
+        text: String(r.text || ''),
+        isActive: r.isActive === 0 || r.isActive === false ? 0 : 1,
+        vec: r.vec ?? null,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  const partsSorted = [...parts].sort((a, b) => a.id.localeCompare(b.id));
+  const unchanged = existingRows.length === partsSorted.length
+    && partsSorted.every((p, i) => existingRows[i].id === p.id && existingRows[i].text === p.text);
+
+  if (unchanged) {
+    const desiredActive = block.isActive ? 1 : 0;
+    const activeMismatch = existingRows.some((r) => (r.isActive === 0 || r.isActive === false ? 0 : 1) !== desiredActive);
+    if (activeMismatch) {
+      if (db.kind === 'sqlite' && db.runRaw) {
+        db.runRaw("UPDATE memoryIndex SET isActive = ? WHERE blockId = ? AND kind = 'content'", desiredActive, block.id);
+      } else {
+        for (const r of existingRows) db.update('memoryIndex', { id: r.id }, { isActive: desiredActive });
+      }
+      vectorSlab.setBlockActive(block.id, block.isActive, block.isActive && !block.supersededBy);
     }
     return false;
   }
 
-  const ctxPrefix = buildContextualPrefix({
-    title: rec.title,
-    section: rec.section,
-    sourceCreatedAt: rec.sourceCreatedAt,
-  });
-  const textForTokens = ctxPrefix ? `${ctxPrefix}\n${rec.content}` : rec.content;
-  const titleTok = tokenizeForIndex(rec.title, 160);
-  const contentTok = tokenizeForIndex(textForTokens, 1600);
-  const tokens = titleTok ? `${titleTok} ${contentTok}` : contentTok;
-  const preserveVec = !!(existing && existing.contentHash === contentHash && existing.vec);
-
-  db.upsert('searchChunks', {
-    id: rec.id,
-    sessionId: rec.sessionId,
-    nodeId: rec.nodeId,
-    blockId: rec.blockId ?? null,
-    turnIndex: rec.turnIndex ?? null,
-    sliceType: rec.sliceType ?? null,
-    kind: rec.kind,
-    role: rec.role,
-    title: rec.title,
-    section: rec.section || null,
-    chunkIndex: rec.chunkIndex,
-    sourceCreatedAt: rec.sourceCreatedAt,
-    isActive: rec.isActive,
-    content: rec.content,
-    tokens,
-    contentHash,
-    vecModel: preserveVec ? existing.vecModel : null,
-    vecDim: preserveVec ? existing.vecDim : null,
-    vecCodec: preserveVec ? (existing.vecCodec || 'f32') : null,
-    vecScale: preserveVec ? (existing.vecScale ?? null) : null,
-    vec: preserveVec ? existing.vec : null,
-    updatedAt: Date.now(),
-  });
-  syncFtsRow(rec.id, rec.sessionId, titleTok, contentTok, { isNew: !existing });
-  if (!preserveVec) vectorSlab.removeSlot(rec.id);
-  return true;
-}
-
-/** 仅刷新指定节点现有切片的 blockId/turnIndex，不动 contentHash 与向量 */
-function stampNodeChunksBlock(sessionId: string, nodeId: string, blockId: string, turnIndex: number): void {
-  const db = getDb();
-  if (db.kind === 'sqlite' && db.runRaw) {
-    db.runRaw(
-      "UPDATE searchChunks SET blockId = ?, turnIndex = ? WHERE sessionId = ? AND nodeId = ? AND +kind = 'message'",
-      blockId,
-      turnIndex,
-      sessionId,
-      nodeId,
-    );
-  } else {
-    const rows = (db.all('searchChunks', { nodeId }) as StoredSearchChunk[])
-      .filter((r) => r.sessionId === sessionId && r.kind === 'message');
-    for (const r of rows) {
-      if ((r.blockId ?? null) !== blockId || (r.turnIndex ?? null) !== turnIndex) {
-        db.update('searchChunks', { id: r.id }, { blockId, turnIndex });
-      }
+  // Replace content rows for this block
+  if (existingRows.length) {
+    if (db.kind === 'sqlite' && db.runRaw) {
+      db.runRaw("DELETE FROM memoryIndex WHERE blockId = ? AND kind = 'content'", block.id);
+    } else {
+      for (const r of existingRows) db.delete('memoryIndex', { id: r.id });
     }
-  }
-}
-
-export function indexNode(
-  sessionId: string,
-  sessionTitle: string,
-  node: ChatNode,
-  opts?: { isActive?: boolean; skipLookup?: boolean; blockId?: string | null; turnIndex?: number | null },
-): number {
-  const db = getDb();
-  const text = String(node.content || '').trim();
-  const parts = chunkTextWithMeta(text, 560, 80, 128);
-  const keepIds = new Set<string>();
-  const isActive = opts?.isActive ?? true;
-  const sourceCreatedAt = Number(node.createdAt || 0) || Date.now();
-
-  let blockId = opts?.blockId ?? null;
-  let turnIndex = opts?.turnIndex ?? null;
-  let projNodeToBlock: Map<string, string> | null = null;
-  if (blockId === null && !opts?.skipLookup) {
-    const proj = syncSessionBlocks(sessionId);
-    if (proj) {
-      blockId = proj.nodeToBlockId.get(node.id) ?? node.id;
-      turnIndex = proj.nodeToTurnIndex.get(node.id) ?? -1;
-      projNodeToBlock = proj.nodeToBlockId;
-      // 助手回复落盘时，把其父 userNode 已有切片的 blockId 就地指向新 Block（零重嵌）
-      if (node.role === 'assistant' && node.parentId) {
-        const parentBid = proj.nodeToBlockId.get(node.parentId);
-        const parentTurn = proj.nodeToTurnIndex.get(node.parentId) ?? turnIndex;
-        if (parentBid) stampNodeChunksBlock(sessionId, node.parentId, parentBid, parentTurn);
-      }
-    }
+    deleteMemoryFtsByBlockAndKind(block.id, 'content');
+    vectorSlab.removeByBlockId(block.id, 'content');
   }
 
-  const sliceType = node.role === 'user' ? 'user_q' : 'assistant_a';
-  let changed = 0;
-
-  for (let idx = 0; idx < parts.length; idx += 1) {
-    const part = parts[idx];
-    const id = `${sessionId}:${node.id}:${part.chunkIndex}`;
-    keepIds.add(id);
-    if (upsertChunk({
+  for (let i = 0; i < parts.length; i += 1) {
+    const id = parts[i].id;
+    db.upsert('memoryIndex', {
       id,
-      sessionId,
-      nodeId: node.id,
-      blockId: blockId || node.id,
-      turnIndex: turnIndex ?? -1,
-      sliceType,
-      kind: 'message',
-      role: node.role,
-      title: sessionTitle || '新对话',
-      section: part.section,
-      chunkIndex: part.chunkIndex,
-      sourceCreatedAt,
-      isActive,
-      content: part.content,
-      skipLookup: opts?.skipLookup,
-    })) {
-      changed += 1;
-    }
+      blockId: block.id,
+      sessionId: session.id,
+      kind: 'content',
+      text: parts[i].text,
+      isActive: block.isActive ? 1 : 0,
+      vec: null,
+      createdAt: block.createdAt,
+    });
+    syncMemoryFtsRow(id, block.id, session.id, 'content', parts[i].text, {
+      isNew: true,
+      extraPrefix: parts[i].prefix,
+    });
   }
-
-  // 清理该节点因文本变短而多出来的旧分块（全量清空重建时跳过）
-  if (!opts?.skipLookup) {
-    const oldRows = db.all('searchChunks', { nodeId: node.id }) as StoredSearchChunk[];
-    for (const r of oldRows) {
-      if (r.kind === 'message' && r.sliceType !== 'detail_meta' && !keepIds.has(r.id)) {
-        deleteFtsByChunkId(r.id);
-        db.delete('searchChunks', { id: r.id });
-        vectorSlab.removeSlot(r.id);
-      }
-    }
-    if (projNodeToBlock) {
-      const s = getSession(sessionId);
-      if (s) {
-        vectorSlab.setSessionActiveNodes(sessionId, new Set(pathOf(s).map((n) => n.id)), projNodeToBlock);
-      }
-    }
-  }
-
-  if (changed > 0 && !opts?.skipLookup) scheduleVectorBackfill();
-  return changed;
+  return parts.length > 0;
 }
 
-/** 为某 Block 写入 1 条极紧凑的外部细节回执切片（≤320 字，避免工具/MCP 原始 JSON 污染向量池） */
-export function indexDetailMetaSlice(input: {
+/**
+ * Index an inline user image directly into `memoryIndex(kind='content')` + Int8 `vectorSlab`
+ * when a multimodal VL embedding model is configured — allows hosts to strip heavy base64
+ * image bytes from `nodes.files` while still preserving full cross-modal visual recall.
+ */
+export async function indexBlockVisualVector(opts: {
   sessionId: string;
   blockId: string;
-  nodeId: string | null;
-  title?: string;
-  turnIndex?: number | null;
-  sourceCreatedAt?: number | null;
-  content: string;
-}): number {
-  const clean = String(input.content || '').replace(/\s+/g, ' ').trim().slice(0, 320);
-  if (clean.length < 4) return 0;
-  const sess = getSession(input.sessionId);
-  const title = input.title || sess?.title || '新对话';
-  const id = `${input.sessionId}:detail:${input.blockId}`;
-  const changed = upsertChunk({
-    id,
-    sessionId: input.sessionId,
-    nodeId: input.nodeId || input.blockId,
-    blockId: input.blockId,
-    turnIndex: input.turnIndex ?? -1,
-    sliceType: 'detail_meta',
-    kind: 'message',
-    role: 'assistant',
-    title,
-    section: '外部细节回执',
-    chunkIndex: 0,
-    sourceCreatedAt: Number(input.sourceCreatedAt || Date.now()) || Date.now(),
-    isActive: true,
-    content: clean,
-  }) ? 1 : 0;
-  if (changed > 0) scheduleVectorBackfill();
-  return changed;
+  image: string;
+  imageName?: string;
+  caption?: string;
+  createdAt?: number;
+}): Promise<boolean> {
+  if (!opts.sessionId || !opts.blockId || !opts.image) return false;
+  if (!embeddingConfigured() || !isMultimodalEmbeddingModel()) return false;
+  const modelKey = activeEmbeddingKey();
+  if (!modelKey) return false;
+  try {
+    const res = await embedInputs([{ image: opts.image }]);
+    const vec = res.vectors[0];
+    if (!vec || !vec.length) return false;
+    const packed = packInt8Vec(vec);
+    const db = getDb();
+    ensureMemoryIndexSchema(db);
+    const id = `img:${opts.blockId}:0`;
+    const label = `[图片] ${String(opts.imageName || 'image').slice(0, 80)}${opts.caption ? ` · ${opts.caption.slice(0, 120)}` : ''}`;
+    const createdAt = opts.createdAt || Date.now();
+    db.upsert('memoryIndex', {
+      id,
+      blockId: opts.blockId,
+      sessionId: opts.sessionId,
+      kind: 'content',
+      text: label,
+      isActive: 1,
+      vec: packed.blob,
+      createdAt,
+    });
+    syncMemoryFtsRow(id, opts.blockId, opts.sessionId, 'content', label, { isNew: false });
+    vectorSlab.upsertSlot({
+      indexId: id,
+      blockId: opts.blockId,
+      sessionId: opts.sessionId,
+      kind: 'content',
+      createdAt,
+      isActive: true,
+      modelKey,
+      i8: packed.i8,
+      scale: packed.scale,
+    });
+    return true;
+  } catch (err) {
+    console.warn('[memory-index] 多模态图片向量化跳过：', errorMessage(err));
+    return false;
+  }
 }
 
-function summarizeSurfaceForSlice(surface: StoredSurface): string {
-  const parts: string[] = [`工作台《${surface.title || '未命名工作台'}》`];
-  if (surface.data && typeof surface.data === 'object') {
-    const entries = Object.entries(surface.data as Record<string, unknown>).slice(0, 8);
-    const kv: string[] = [];
-    for (const [k, v] of entries) {
-      const raw = typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'
-        ? String(v)
-        : JSON.stringify(v);
-      if (!raw) continue;
-      kv.push(`${k}=${raw.slice(0, 60)}`);
-      if (kv.join('；').length > 220) break;
+/** Sync branch activity across `blocks`, `memoryIndex`, and `vectorSlab` with ZERO vector recompute. */
+export function syncSessionActiveState(sessionId: string): void {
+  const proj = syncSessionBlocks(sessionId);
+  if (!proj) return;
+  const db = getDb();
+  for (const blk of proj.blocks) {
+    const contentActive = blk.isActive ? 1 : 0;
+    const triggerActive = blk.isActive && !blk.supersededBy ? 1 : 0;
+    if (db.kind === 'sqlite' && db.runRaw) {
+      db.runRaw(
+        "UPDATE memoryIndex SET isActive = ? WHERE blockId = ? AND kind IN ('content', 'entity')",
+        contentActive,
+        blk.id,
+      );
+      db.runRaw(
+        "UPDATE memoryIndex SET isActive = ? WHERE blockId = ? AND kind = 'trigger'",
+        triggerActive,
+        blk.id,
+      );
+    } else {
+      const rows = (db.all('memoryIndex', { blockId: blk.id }) as Array<Record<string, unknown>>) || [];
+      for (const r of rows) {
+        const next = r.kind === 'trigger' ? triggerActive : contentActive;
+        db.update('memoryIndex', { id: String(r.id) }, { isActive: next });
+      }
     }
-    if (kv.length) parts.push(`数据：${kv.join('；')}`);
+    vectorSlab.setBlockActive(blk.id, blk.isActive, blk.isActive && !blk.supersededBy);
   }
-  const doneActions = (surface.actions || []).filter((a) => a.state === 'done').slice(-3);
-  if (doneActions.length) {
-    const actText = doneActions.map((a) => {
-      const drafts = Array.isArray(a.drafts)
-        ? (a.drafts as Array<{ path?: string; preview?: string }>)
-        : [];
-      const d = drafts.map((x) => `${x.path || ''}:${x.preview || ''}`).join(',');
-      return d ? `${a.name}(${d})` : a.name;
-    }).join('；');
-    parts.push(`动作：${actText}`);
-  }
-  return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 400);
+  invalidateEntityDictionary();
 }
 
-/** 索引工作台终态（激活 kind='surface' 槽位并归档完整快照到 Tier 3 冷细节） */
-export function indexSurfaceSlice(surface: StoredSurface): number {
-  if (!surface || !surface.id || !surface.sessionId) return 0;
-  const sess = getSession(surface.sessionId);
-  const sessionTitle = sess?.title || surface.title || '工作台';
-  const blockId = surface.anchorNodeId || surface.id;
-  const createdMs = Date.parse(surface.updatedAt || surface.createdAt || '') || Date.now();
-  const content = summarizeSurfaceForSlice(surface);
+export function indexSessionAll(session: SessionTree): { blocks: number; updated: number } {
+  const proj = syncSessionBlocks(session.id);
+  if (!proj) return { blocks: 0, updated: 0 };
+  const nodeById = new Map((session.nodes || []).map((n) => [n.id, n]));
+  let updated = 0;
+  for (const blk of proj.blocks) {
+    if (indexBlockContent(session, blk, nodeById)) updated += 1;
+  }
+  syncSessionActiveState(session.id);
+  return { blocks: proj.blocks.length, updated };
+}
+
+/* ---------- Vector Backfill Pass (Single-BLOB Int8 + meta.vec_model tracking) ---------- */
+
+let backfillRunning = false;
+let backfillTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function cancelScheduledVectorBackfill(): void {
+  if (backfillTimer) {
+    clearTimeout(backfillTimer);
+    backfillTimer = null;
+  }
+}
+
+export function scheduleVectorBackfill(delayMs = 500): void {
+  if (!embeddingConfigured() || backfillRunning || backfillTimer) return;
+  backfillTimer = setTimeout(() => {
+    backfillTimer = null;
+    void runVectorBackfillPass();
+  }, delayMs);
+  backfillTimer.unref?.();
+}
+
+export async function runVectorBackfillPass(opts?: {
+  drainAll?: boolean;
+  batchSize?: number;
+}): Promise<{ embedded: number; remaining: number }> {
+  if (!embeddingConfigured()) return { embedded: 0, remaining: 0 };
+  const modelKey = activeEmbeddingKey();
+  if (!modelKey) return { embedded: 0, remaining: 0 };
+  if (backfillRunning) return { embedded: 0, remaining: 0 };
+
+  backfillRunning = true;
+  let embedded = 0;
+  const batchSize = Math.max(4, Math.min(64, opts?.batchSize ?? 32));
+  const maxPerPass = opts?.drainAll ? 100_000 : 128;
 
   try {
-    saveBlockDetail({
-      id: `dt-sf-${surface.id}`,
-      sessionId: surface.sessionId,
-      blockId,
-      nodeId: surface.anchorNodeId || null,
-      kind: 'surface',
-      toolName: 'surface',
-      title: surface.title || '工作台',
-      payload: {
-        id: surface.id,
-        title: surface.title,
-        revision: surface.revision,
-        status: surface.status,
-        data: surface.data,
-        computed: surface.computed,
-        actions: (surface.actions || []).slice(-10),
-      },
-      sourceCreatedAt: createdMs,
-    });
-  } catch (err) {
-    console.warn('[search-index] 归档工作台冷细节失败：', errorMessage(err));
-  }
-
-  const changed = upsertChunk({
-    id: `${surface.sessionId}:surface:${surface.id}`,
-    sessionId: surface.sessionId,
-    nodeId: surface.anchorNodeId || null,
-    blockId,
-    turnIndex: -1,
-    sliceType: 'surface',
-    kind: 'surface',
-    role: 'assistant',
-    title: sessionTitle,
-    section: `工作台·${surface.title || ''}`.slice(0, 60),
-    chunkIndex: 0,
-    sourceCreatedAt: createdMs,
-    isActive: surface.status !== 'archived',
-    content,
-  }) ? 1 : 0;
-  if (changed > 0) scheduleVectorBackfill();
-  return changed;
-}
-
-export function removeNodeChunks(nodeId: string): void {
-  const db = getDb();
-  const rows = db.all('searchChunks', { nodeId }) as StoredSearchChunk[];
-  for (const r of rows) {
-    deleteFtsByChunkId(r.id);
-    db.delete('searchChunks', { id: r.id });
-    vectorSlab.removeSlot(r.id);
-  }
-}
-
-export function removeSessionChunks(sessionId: string): void {
-  const db = getDb();
-  db.delete('searchChunks', { sessionId });
-  deleteFtsBySessionId(sessionId);
-  vectorSlab.removeSession(sessionId);
-  removeSessionDetails(sessionId);
-}
-
-/** 同步某会话内全部消息分块的 isActive、blockId、turnIndex 及内存向量池活跃掩码（分支切换 / 新分支落叶时触发） */
-export function syncSessionBranchActive(sessionId: string): void {
-  const s = getSession(sessionId);
-  if (!s) return;
-  const activeNodeIds = new Set(pathOf(s).map((n) => n.id));
-  const proj = syncSessionBlocks(sessionId);
-  const nodeToBlock = proj?.nodeToBlockId || new Map<string, string>();
-  const nodeToTurn = proj?.nodeToTurnIndex || new Map<string, number>();
-
-  const db = getDb();
-  if (db.kind === 'sqlite' && db.runRaw) {
-    db.transaction(() => {
-      // +kind 抑制低基数 searchChunks_kind 索引，强制走 searchChunks_sessionId
-      db.runRaw("UPDATE searchChunks SET isActive = 0 WHERE sessionId = ? AND +kind = 'message'", sessionId);
-      const ids = [...activeNodeIds];
-      const batch = 200;
-      for (let i = 0; i < ids.length; i += batch) {
-        const slice = ids.slice(i, i + batch);
-        const ph = slice.map(() => '?').join(', ');
-        db.runRaw(
-          `UPDATE searchChunks SET isActive = 1 WHERE sessionId = ? AND +kind = 'message' AND nodeId IN (${ph})`,
-          sessionId,
-          ...slice,
-        );
+    const db = getDb();
+    ensureMemoryIndexSchema(db);
+    const storedModel = getStoredVecModel();
+    if (storedModel !== modelKey) {
+      // Model switched (or first vectorization): reset old vectors so every row matches the active model
+      if (storedModel) {
+        if (db.kind === 'sqlite' && db.runRaw) {
+          db.runRaw("UPDATE memoryIndex SET vec = NULL WHERE kind IN ('content', 'trigger')");
+        } else {
+          const all = (db.all('memoryIndex') as Array<Record<string, unknown>>) || [];
+          for (const r of all) {
+            if (r.kind === 'content' || r.kind === 'trigger') db.update('memoryIndex', { id: String(r.id) }, { vec: null });
+          }
+        }
+        vectorSlab.reset();
       }
-      for (const [nid, bid] of nodeToBlock.entries()) {
-        const tIdx = nodeToTurn.get(nid) ?? -1;
-        db.runRaw(
-          "UPDATE searchChunks SET blockId = ?, turnIndex = ? WHERE sessionId = ? AND nodeId = ? AND +kind = 'message'",
-          bid,
-          tIdx,
-          sessionId,
-          nid,
-        );
+      setStoredVecModel(modelKey);
+    }
+
+    while (embedded < maxPerPass) {
+      let pending: Array<{
+        id: string;
+        blockId: string;
+        sessionId: string;
+        kind: 'content' | 'trigger';
+        text: string;
+        isActive: number | boolean;
+        createdAt: number;
+      }> = [];
+
+      if (db.kind === 'sqlite' && db.queryRaw) {
+        pending = db.queryRaw(
+          "SELECT id, blockId, sessionId, kind, text, isActive, createdAt FROM memoryIndex WHERE kind IN ('content', 'trigger') AND vec IS NULL ORDER BY createdAt DESC LIMIT ?",
+          batchSize,
+        ) as typeof pending;
+      } else {
+        const all = (db.all('memoryIndex') as Array<Record<string, unknown>>) || [];
+        pending = all
+          .filter((r) => (r.kind === 'content' || r.kind === 'trigger') && !r.vec)
+          .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+          .slice(0, batchSize)
+          .map((r) => ({
+            id: String(r.id),
+            blockId: String(r.blockId),
+            sessionId: String(r.sessionId),
+            kind: (r.kind === 'trigger' ? 'trigger' : 'content') as 'content' | 'trigger',
+            text: String(r.text || ''),
+            isActive: r.isActive === 0 || r.isActive === false ? 0 : 1,
+            createdAt: Number(r.createdAt || 0) || 0,
+          }));
       }
-      db.runRaw("UPDATE searchChunks SET isActive = 1 WHERE sessionId = ? AND +kind = 'memory'", sessionId);
-    });
-  } else {
-    const rows = db.all('searchChunks', { sessionId }) as StoredSearchChunk[];
-    db.transaction(() => {
-      for (const r of rows) {
-        const nextActive = r.kind === 'memory'
-          ? true
-          : r.kind === 'surface'
-            ? (r.isActive !== false && r.isActive !== 0)
-            : (!!r.nodeId && activeNodeIds.has(r.nodeId));
-        const curActive = r.isActive !== false && r.isActive !== 0;
-        const nextBlockId = r.kind === 'message' && r.nodeId && nodeToBlock.has(r.nodeId)
-          ? nodeToBlock.get(r.nodeId)!
-          : (r.blockId ?? null);
-        const nextTurn = r.kind === 'message' && r.nodeId && nodeToTurn.has(r.nodeId)
-          ? nodeToTurn.get(r.nodeId)!
-          : (r.turnIndex ?? null);
-        if (
-          nextActive !== curActive
-          || (r.blockId ?? null) !== nextBlockId
-          || (r.turnIndex ?? null) !== nextTurn
-        ) {
-          db.update('searchChunks', { id: r.id }, {
-            isActive: nextActive,
-            blockId: nextBlockId,
-            turnIndex: nextTurn,
+
+      if (!pending.length) break;
+      const vlMode = isMultimodalEmbeddingModel();
+      const inputs: EmbedInput[] = pending.map((p) => {
+        if (vlMode && p.id.startsWith('img:')) {
+          const blk = getBlock(p.blockId);
+          const sess = blk ? getSession(blk.sessionId) : null;
+          const uNode = blk?.userNodeId && sess
+            ? (sess.nodes || []).find((n) => n.id === blk.userNodeId)
+            : null;
+          const img = extractNodeFirstImage(uNode);
+          if (img) return { image: img.image };
+        }
+        return p.text || ' ';
+      });
+      const res = await embedInputs(inputs);
+      db.transaction(() => {
+        for (let i = 0; i < pending.length; i += 1) {
+          const row = pending[i];
+          const packed = packInt8Vec(res.vectors[i]);
+          db.update('memoryIndex', { id: row.id }, { vec: packed.blob });
+          vectorSlab.upsertSlot({
+            indexId: row.id,
+            blockId: row.blockId,
+            sessionId: row.sessionId,
+            kind: row.kind,
+            createdAt: row.createdAt,
+            isActive: row.isActive !== 0 && row.isActive !== false,
+            modelKey,
+            i8: packed.i8,
+            scale: packed.scale,
           });
         }
-      }
-    });
-  }
-  vectorSlab.setSessionActiveNodes(sessionId, activeNodeIds, nodeToBlock);
-}
-
-export function indexMemoryCheckpoint(cp: MemoryCheckpoint, sessionTitle?: string): number {
-  const db = getDb();
-  const title = sessionTitle || getSession(cp.sessionId)?.title || '新对话';
-  // 先清掉该会话旧的 memory chunk，确保始终只检索最新工作记忆
-  const old = (db.all('searchChunks', { sessionId: cp.sessionId }) as StoredSearchChunk[])
-    .filter((r) => r.kind === 'memory' && r.id !== `${cp.sessionId}:memory:${cp.id}`);
-  for (const r of old) {
-    db.delete('searchChunks', { id: r.id });
-    deleteFtsByChunkId(r.id);
-    vectorSlab.removeSlot(r.id);
-  }
-  if (!hasMemoryContent(cp.memory)) {
-    const cid = `${cp.sessionId}:memory:${cp.id}`;
-    db.delete('searchChunks', { id: cid });
-    deleteFtsByChunkId(cid);
-    vectorSlab.removeSlot(cid);
-    return 0;
-  }
-  const text = formatWorkingMemoryForPrompt(cp.memory, { title: '工作记忆' });
-  const sourceCreatedAt = Number(cp.updatedAt || cp.createdAt || 0) || Date.now();
-  const changed = upsertChunk({
-    id: `${cp.sessionId}:memory:${cp.id}`,
-    sessionId: cp.sessionId,
-    nodeId: cp.watermarkNodeId || null,
-    blockId: cp.watermarkNodeId || null,
-    turnIndex: -1,
-    sliceType: 'memory',
-    kind: 'memory',
-    role: 'memory',
-    title,
-    section: '工作记忆',
-    chunkIndex: 0,
-    sourceCreatedAt,
-    isActive: true,
-    content: text.slice(0, 3200),
-  }) ? 1 : 0;
-  if (changed > 0) scheduleVectorBackfill();
-  return changed;
-}
-
-export function updateSessionTitleChunks(sessionId: string, newTitle: string): void {
-  const db = getDb();
-  const rows = db.all('searchChunks', { sessionId }) as StoredSearchChunk[];
-  if (!rows.length) return;
-  const titleTok = tokenizeForIndex(newTitle || '新对话', 160);
-  db.transaction(() => {
-    for (const r of rows) {
-      if (r.title === newTitle) continue;
-      const section = String(r.section || '');
-      const ctxPrefix = buildContextualPrefix({
-        title: newTitle,
-        section,
-        sourceCreatedAt: r.sourceCreatedAt || r.updatedAt,
       });
-      const contentTok = tokenizeForIndex(ctxPrefix ? `${ctxPrefix}\n${r.content}` : r.content, 1600);
-      const tokens = titleTok ? `${titleTok} ${contentTok}` : contentTok;
-      db.update('searchChunks', { id: r.id }, {
-        title: newTitle,
-        tokens,
-        contentHash: hashOf(newTitle, section, r.content),
-        updatedAt: Date.now(),
-      });
-      syncFtsRow(r.id, sessionId, titleTok, contentTok);
+      embedded += pending.length;
+      if (!opts?.drainAll && embedded >= maxPerPass) break;
     }
-  });
+
+    const remaining = countPendingVectors();
+    if (remaining > 0 && !opts?.drainAll) scheduleVectorBackfill(1500);
+    return { embedded, remaining };
+  } catch (err) {
+    console.warn('[memory-index] 后台向量回填失败：', errorMessage(err));
+    return { embedded, remaining: countPendingVectors() };
+  } finally {
+    backfillRunning = false;
+  }
 }
 
-/** 启动补建或手动重建全部搜索索引（同步完成 FTS5 + 活跃分支列，向量异步队列补全） */
+function countPendingVectors(): number {
+  const db = getDb();
+  if (db.kind === 'sqlite' && db.queryRaw) {
+    const rows = db.queryRaw(
+      "SELECT COUNT(*) AS n FROM memoryIndex WHERE kind IN ('content', 'trigger') AND vec IS NULL",
+    ) as Array<{ n: number }>;
+    return Number(rows[0]?.n || 0);
+  }
+  return ((db.all('memoryIndex') as Array<Record<string, unknown>>) || [])
+    .filter((r) => (r.kind === 'content' || r.kind === 'trigger') && !r.vec).length;
+}
+
+/* ---------- Full Backfill, Status & Host Hook Wiring ---------- */
+
 export function backfillSearchIndex({ forceRebuild = false }: { forceRebuild?: boolean } = {}) {
   const db = getDb();
-  const sessions = exportSessions() as SessionTree[];
-  const liveSessionIds = new Set(sessions.map((s) => s.id));
-  let indexedChunks = 0;
+  ensureBlockStoreSchema(db);
+  ensureMemoryIndexSchema(db);
 
-  db.transaction(() => {
-    if (forceRebuild) {
-      db.deleteAll('searchChunks');
+  if (forceRebuild) {
+    db.transaction(() => {
       if (db.kind === 'sqlite' && db.runRaw) {
-        try { db.runRaw('DELETE FROM search_fts'); } catch { /* ignore */ }
+        db.runRaw("DELETE FROM memoryIndex WHERE kind = 'content'");
+        db.runRaw("DELETE FROM memory_fts WHERE kind = 'content'");
+      } else {
+        const all = (db.all('memoryIndex') as Array<Record<string, unknown>>) || [];
+        for (const r of all) if (r.kind === 'content') db.delete('memoryIndex', { id: String(r.id) });
       }
-      vectorSlab.reset();
-    } else if (db.kind === 'sqlite' && db.queryRaw) {
-      // 仅按 sessionId 去重扫孤儿，避免全表反序列化
-      const existingSids = db.queryRaw('SELECT DISTINCT sessionId FROM searchChunks') as Array<{ sessionId: string }>;
-      for (const row of existingSids) {
-        if (!liveSessionIds.has(row.sessionId)) {
-          db.delete('searchChunks', { sessionId: row.sessionId });
-          deleteFtsBySessionId(row.sessionId);
-          vectorSlab.removeSession(row.sessionId);
-        }
-      }
-    } else {
-      const allExisting = db.all('searchChunks') as StoredSearchChunk[];
-      for (const r of allExisting) {
-        if (!liveSessionIds.has(r.sessionId)) {
-          db.delete('searchChunks', { id: r.id });
-          deleteFtsByChunkId(r.id);
-          vectorSlab.removeSlot(r.id);
-        }
-      }
-    }
-
-    for (const s of sessions) {
-      const activeIds = new Set(pathOf(s).map((n) => n.id));
-      const proj = syncSessionBlocks(s.id);
-      for (const n of s.nodes || []) {
-        if (!n.content || !n.content.trim()) continue;
-        indexedChunks += indexNode(s.id, s.title || '新对话', n, {
-          isActive: activeIds.has(n.id),
-          skipLookup: forceRebuild,
-          blockId: proj?.nodeToBlockId.get(n.id) ?? n.id,
-          turnIndex: proj?.nodeToTurnIndex.get(n.id) ?? -1,
-        });
-      }
-      const cps = listSessionCheckpoints(s.id);
-      if (cps.length) {
-        indexedChunks += indexMemoryCheckpoint(cps[0], s.title || '新对话');
-      }
-    }
-    for (const sf of loadSurfaces() as StoredSurface[]) {
-      if (!sf || !liveSessionIds.has(sf.sessionId)) continue;
-      indexedChunks += indexSurfaceSlice(sf);
-    }
-  });
-
-  try {
-    backfillDetailFts({ forceRebuild });
-  } catch (err) {
-    console.warn('[search-index] 回填 detail_fts 跳过：', errorMessage(err));
+      vectorSlab.contentSlab.reset();
+    });
   }
 
-  if (embeddingConfigured()) scheduleVectorBackfill();
+  const sessions = exportSessions();
+  let totalBlocks = 0;
+  let updatedBlocks = 0;
+  db.transaction(() => {
+    for (const s of sessions) {
+      const r = indexSessionAll(s);
+      totalBlocks += r.blocks;
+      updatedBlocks += r.updated;
+    }
+  });
+  backfillAttachmentFts({ forceRebuild });
+  invalidateEntityDictionary();
+  if (embeddingConfigured()) scheduleVectorBackfill(300);
   return {
-    indexedChunks,
+    sessions: sessions.length,
+    blocks: totalBlocks,
+    updatedBlocks,
     ...getSearchIndexStatus(),
   };
 }
 
-/* ---------------- 后台 O(N) 限流向量化队列 ---------------- */
-
-let vectorTimer: ReturnType<typeof setTimeout> | null = null;
-let vectorInFlight: Promise<{ embedded: number; failed: number }> | null = null;
-
-export function cancelScheduledVectorBackfill(): void {
-  if (vectorTimer) {
-    clearTimeout(vectorTimer);
-    vectorTimer = null;
-  }
-}
-
-export function scheduleVectorBackfill(delayMs = 120): void {
-  if (!embeddingConfigured()) return;
-  if (vectorTimer) return;
-  vectorTimer = setTimeout(() => {
-    vectorTimer = null;
-    void runVectorBackfillPass();
-  }, delayMs);
-  vectorTimer.unref?.();
-}
-
-interface PendingVecRow {
-  id: string;
-  sessionId: string;
-  blockId?: string | null;
-  kind: string;
-  role: string | null;
-  isActive: number | boolean | null;
-  title: string;
-  section: string | null;
-  sourceCreatedAt: number | null;
-  content: string;
-}
-
-function fetchPendingVectorBatch(modelKey: string, batchSize = 16): PendingVecRow[] {
-  const db = getDb();
-  if (db.kind === 'sqlite' && db.queryRaw) {
-    // 优先走 vecModel IS NULL 索引路径（新建分块占绝大多数），再兜底切换模型后的旧向量
-    const fresh = db.queryRaw(
-      'SELECT id, sessionId, blockId, kind, role, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NULL LIMIT ?',
-      batchSize,
-    ) as PendingVecRow[];
-    if (fresh.length >= batchSize) return fresh;
-    const remain = batchSize - fresh.length;
-    const stale = db.queryRaw(
-      'SELECT id, sessionId, blockId, kind, role, isActive, title, section, sourceCreatedAt, content FROM searchChunks WHERE vecModel IS NOT NULL AND (vecModel != ? OR vec IS NULL) LIMIT ?',
-      modelKey,
-      remain,
-    ) as PendingVecRow[];
-    return fresh.concat(stale);
-  }
-  return (db.all('searchChunks') as StoredSearchChunk[])
-    .filter((r) => r.vecModel !== modelKey || !r.vec)
-    .slice(0, batchSize)
-    .map((r) => ({
-      id: r.id,
-      sessionId: r.sessionId,
-      blockId: r.blockId ?? null,
-      kind: r.kind,
-      role: r.role || null,
-      isActive: r.isActive === false ? 0 : 1,
-      title: r.title,
-      section: r.section || null,
-      sourceCreatedAt: r.sourceCreatedAt ?? null,
-      content: r.content,
-    }));
-}
-
-function hasPendingVectors(modelKey: string): boolean {
-  const db = getDb();
-  if (db.kind === 'sqlite' && db.queryRaw) {
-    const fresh = db.queryRaw('SELECT 1 AS ok FROM searchChunks WHERE vecModel IS NULL LIMIT 1') as Array<{ ok: number }>;
-    if (fresh.length > 0) return true;
-    const stale = db.queryRaw(
-      'SELECT 1 AS ok FROM searchChunks WHERE vecModel IS NOT NULL AND (vecModel != ? OR vec IS NULL) LIMIT 1',
-      modelKey,
-    ) as Array<{ ok: number }>;
-    return stale.length > 0;
-  }
-  return (db.all('searchChunks') as StoredSearchChunk[]).some((r) => r.vecModel !== modelKey || !r.vec);
-}
-
-/** 主动跑完一轮（或全部）待向量化分块；若后台已有在途批次，drainAll=true 会先等待其落盘再继续抽干 */
-export async function runVectorBackfillPass({ drainAll = false }: { drainAll?: boolean } = {}): Promise<{ embedded: number; failed: number }> {
-  if (!embeddingConfigured()) return { embedded: 0, failed: 0 };
-  if (vectorInFlight) {
-    const first = await vectorInFlight;
-    if (!drainAll) return first;
-  }
-  const modelKey = activeEmbeddingKey();
-  if (!modelKey) return { embedded: 0, failed: 0 };
-
-  const batchSize = drainAll ? 128 : 16;
-  const targetDb = getDb();
-  const task = (async () => {
-    let embedded = 0;
-    let failed = 0;
-    let consecutiveErrors = 0;
-    let lastLogged = 0;
-    for (;;) {
-      const db = getDb();
-      if (db !== targetDb) break;
-      const rows = fetchPendingVectorBatch(modelKey, batchSize);
-      if (!rows.length) break;
-      try {
-        const inputs = rows.map((r) => {
-          const prefix = buildContextualPrefix({
-            title: r.title,
-            section: r.section,
-            sourceCreatedAt: r.sourceCreatedAt,
-          });
-          return (prefix ? `${prefix}\n${r.content}` : r.content).slice(0, 4000);
-        });
-        const res = await embedTexts(inputs);
-        if (getDb() !== targetDb) break;
-        db.transaction(() => {
-          for (let i = 0; i < rows.length; i += 1) {
-            const q = quantizeInt8(res.vectors[i]);
-            db.update('searchChunks', { id: rows[i].id }, {
-              vecModel: modelKey,
-              vecDim: res.dim,
-              vecCodec: 'i8',
-              vecScale: q.scale,
-              vec: q.bytes,
-              updatedAt: Date.now(),
-            });
-            vectorSlab.upsertSlot({
-              chunkId: rows[i].id,
-              sessionId: rows[i].sessionId,
-              blockId: rows[i].blockId ?? null,
-              kind: rows[i].kind || 'message',
-              role: rows[i].role || null,
-              sourceCreatedAt: rows[i].sourceCreatedAt ?? null,
-              isActive: rows[i].isActive !== 0 && rows[i].isActive !== false,
-              modelKey,
-              i8: q.i8,
-              scale: q.scale,
-            });
-          }
-        });
-        embedded += rows.length;
-        consecutiveErrors = 0;
-        if (drainAll && embedded - lastLogged >= 1280) {
-          lastLogged = embedded;
-          console.log(`[search-index] backfill progress: embedded=${embedded}`);
-        }
-      } catch (err) {
-        consecutiveErrors += 1;
-        console.warn(`[search-index] 后台向量化重试(${consecutiveErrors}/5)：`, errorMessage(err));
-        if (!drainAll || consecutiveErrors >= 5) {
-          failed += rows.length;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, Math.min(15_000, 2000 * consecutiveErrors)));
-        continue;
-      }
-      if (!drainAll) {
-        if (hasPendingVectors(modelKey)) scheduleVectorBackfill(350);
-        break;
-      }
-    }
-    return { embedded, failed };
-  })();
-
-  vectorInFlight = task;
-  try {
-    return await task;
-  } finally {
-    if (vectorInFlight === task) vectorInFlight = null;
-  }
-}
-
 export function getSearchIndexStatus() {
   const db = getDb();
-  const modelKey = activeEmbeddingKey();
-  let totalChunks = 0;
-  let vectorized = 0;
+  ensureMemoryIndexSchema(db);
+  let totalBlocks = 0;
+  let pendingExtractBlocks = 0;
+  let contentRows = 0;
+  let triggerRows = 0;
+  let entityRows = 0;
+  let embeddedRows = 0;
+  let attachmentRows = 0;
 
   if (db.kind === 'sqlite' && db.queryRaw) {
-    const tRow = db.queryRaw('SELECT COUNT(*) AS n FROM searchChunks') as Array<{ n: number }>;
-    totalChunks = Number(tRow[0]?.n || 0);
-    if (modelKey) {
-      const vRow = db.queryRaw(
-        'SELECT COUNT(*) AS n FROM searchChunks WHERE vecModel = ? AND vec IS NOT NULL',
-        modelKey,
-      ) as Array<{ n: number }>;
-      vectorized = Number(vRow[0]?.n || 0);
+    const bStats = db.queryRaw(
+      'SELECT COUNT(*) AS total, SUM(CASE WHEN indexed = 0 AND isActive = 1 AND assistantNodeId IS NOT NULL THEN 1 ELSE 0 END) AS pending FROM blocks',
+    ) as Array<{ total: number; pending: number }>;
+    totalBlocks = Number(bStats[0]?.total || 0);
+    pendingExtractBlocks = Number(bStats[0]?.pending || 0);
+
+    const iStats = db.queryRaw(
+      "SELECT kind, COUNT(*) AS cnt, SUM(CASE WHEN vec IS NOT NULL THEN 1 ELSE 0 END) AS emb FROM memoryIndex GROUP BY kind",
+    ) as Array<{ kind: string; cnt: number; emb: number }>;
+    for (const r of iStats) {
+      if (r.kind === 'content') { contentRows = Number(r.cnt || 0); embeddedRows += Number(r.emb || 0); }
+      else if (r.kind === 'trigger') { triggerRows = Number(r.cnt || 0); embeddedRows += Number(r.emb || 0); }
+      else if (r.kind === 'entity') { entityRows = Number(r.cnt || 0); }
     }
+    const aStats = db.queryRaw('SELECT COUNT(*) AS cnt FROM blockAttachments') as Array<{ cnt: number }>;
+    attachmentRows = Number(aStats[0]?.cnt || 0);
   } else {
-    const rows = db.all('searchChunks') as StoredSearchChunk[];
-    totalChunks = rows.length;
-    vectorized = modelKey
-      ? rows.filter((r) => r.vecModel === modelKey && !!r.vec).length
-      : 0;
+    const blocks = (db.all('blocks') as Array<Record<string, unknown>>) || [];
+    totalBlocks = blocks.length;
+    pendingExtractBlocks = blocks.filter((b) => Number(b.indexed || 0) === 0 && b.isActive !== 0 && b.isActive !== false && !!b.assistantNodeId).length;
+    const rows = (db.all('memoryIndex') as Array<Record<string, unknown>>) || [];
+    for (const r of rows) {
+      if (r.kind === 'content') { contentRows += 1; if (r.vec) embeddedRows += 1; }
+      else if (r.kind === 'trigger') { triggerRows += 1; if (r.vec) embeddedRows += 1; }
+      else if (r.kind === 'entity') { entityRows += 1; }
+    }
+    attachmentRows = ((db.all('blockAttachments') as unknown[]) || []).length;
   }
 
-  const rrCfg = getRerankConfig();
-  const slab = vectorSlab.getStats();
+  const embedReady = embeddingConfigured();
+  const embedCfg = getEmbeddingConfig();
+  const vectorableRows = contentRows + triggerRows;
+  const rerankReady = rerankConfigured();
+  const rerankCfg = getRerankConfig();
   return {
-    engine: db.kind === 'sqlite' ? 'sqlite-fts5' : 'file-bm25',
-    totalChunks,
-    vectorizedChunks: vectorized,
-    pendingVectors: modelKey ? Math.max(0, totalChunks - vectorized) : 0,
-    embeddingConfigured: embeddingConfigured(),
-    embeddingModel: modelKey ? modelKey.split('|').slice(1).join('|') : '',
-    rerankConfigured: rerankConfigured(),
-    rerankModel: rerankConfigured() ? rrCfg.model : '',
-    rerankKeyReused: !!rrCfg.keyReused,
-    slabCount: slab.count,
-    slabBytes: slab.bytesUsed,
-    indexing: !!vectorInFlight,
+    totalBlocks,
+    pendingExtractBlocks,
+    totalChunks: contentRows,
+    contentRows,
+    triggerRows,
+    entityRows,
+    attachmentRows,
+    embeddedChunks: embeddedRows,
+    pendingVectors: Math.max(0, vectorableRows - embeddedRows),
+    embeddingConfigured: embedReady,
+    embeddingModel: embedReady ? activeEmbeddingKey() : '',
+    embeddingDimension: embedCfg.dimension || 0,
+    multimodalEmbedding: embedReady && isMultimodalEmbeddingModel(embedCfg.model),
+    rerankConfigured: rerankReady,
+    rerankModel: rerankReady ? rerankCfg.model : '',
+    rerankKeyReused: !!rerankCfg.keyReused,
+    multimodalRerank: rerankReady && isMultimodalRerankModel(rerankCfg.model),
+    mode: embedReady ? (rerankReady ? 'hybrid+rerank' : 'hybrid') : 'fts',
+    slab: vectorSlab.getStats(),
   };
 }
 
-const hookedHosts = new WeakSet<object>();
-let memoryHookInstalled = false;
+let onBlockCompletedHook: ((sessionId: string) => void) | null = null;
 
-/** 挂接 sessions / memory 写穿透钩子并执行启动增量补建 */
+/** Internal registration so `struct-extractor.ts` avoids circular import with `search-index.ts`. */
+export function registerBlockCompletedHook(fn: ((sessionId: string) => void) | null): void {
+  onBlockCompletedHook = fn;
+}
+
+/** Wire write-through session hooks once per host and perform incremental initial backfill. */
 export function initSearchIndex(): void {
   const host = getMemoryHost();
-  if (!hookedHosts.has(host as unknown as object)) {
-    hookedHosts.add(host as unknown as object);
-    onSessionChange((evt) => {
-      try {
-        if (evt.type === 'node_upsert') {
-          indexNode(evt.sessionId, evt.title, evt.node);
-        } else if (evt.type === 'nodes_removed') {
-          for (const id of evt.nodeIds) removeNodeChunks(id);
-          removeNodeDetails(evt.sessionId, evt.nodeIds);
-        } else if (evt.type === 'session_deleted') {
-          removeSessionChunks(evt.sessionId);
-        } else if (evt.type === 'title_updated') {
-          updateSessionTitleChunks(evt.sessionId, evt.title);
-        } else if (evt.type === 'branch_changed') {
-          syncSessionBranchActive(evt.sessionId);
-        } else if (evt.type === 'sessions_imported') {
-          backfillSearchIndex({ forceRebuild: false });
-        }
-      } catch (err) {
-        console.warn('[search-index] 写穿透更新失败：', errorMessage(err));
-      }
-    });
-    onSessionDrop((sessionId) => {
-      try {
-        removeSessionChunks(sessionId);
-      } catch { /* 淘汰清理尽力而为 */ }
-    });
-    onSurfaceChange((evt) => {
-      try {
-        if (evt.type === 'surface_upsert') {
-          indexSurfaceSlice(evt.surface);
-        } else if (evt.type === 'session_removed') {
-          const db = getDb();
-          const rows = (db.all('searchChunks', { sessionId: evt.sessionId }) as StoredSearchChunk[])
-            .filter((r) => r.kind === 'surface');
-          for (const r of rows) {
-            deleteFtsByChunkId(r.id);
-            db.delete('searchChunks', { id: r.id });
-            vectorSlab.removeSlot(r.id);
+  if (wiredHosts.has(host as unknown as object)) return;
+  wiredHosts.add(host as unknown as object);
+
+  ensureBlockStoreSchema();
+  ensureMemoryIndexSchema();
+  ensureFeedbackSchema();
+
+  onSessionChange((evt) => {
+    try {
+      if (evt.type === 'node_upsert') {
+        const sess = getSession(evt.sessionId);
+        if (!sess) return;
+        const proj = syncSessionBlocks(evt.sessionId);
+        if (!proj) return;
+        const bid = proj.nodeToBlockId.get(evt.node.id);
+        const blk = bid ? getBlock(bid) : null;
+        if (blk) {
+          indexBlockContent(sess, blk);
+          if (embeddingConfigured()) scheduleVectorBackfill(400);
+          if (evt.node.role === 'assistant' && blk.assistantNodeId && onBlockCompletedHook) {
+            onBlockCompletedHook(evt.sessionId);
           }
         }
-      } catch (err) {
-        console.warn('[search-index] 工作台索引同步失败：', errorMessage(err));
+      } else if (evt.type === 'branch_changed') {
+        syncSessionActiveState(evt.sessionId);
+      } else if (evt.type === 'nodes_removed') {
+        removeNodesCascade(evt.sessionId, evt.nodeIds);
+        deleteFeedbackForUserNodes(evt.nodeIds);
+        invalidateEntityDictionary();
+      } else if (evt.type === 'session_deleted') {
+        removeSessionCascade(evt.sessionId);
+        deleteFeedbackForSession(evt.sessionId);
+        invalidateEntityDictionary();
+      } else if (evt.type === 'title_updated') {
+        const sess = getSession(evt.sessionId);
+        if (sess) indexSessionAll(sess);
+      } else if (evt.type === 'sessions_imported') {
+        backfillSearchIndex();
       }
-    });
-  }
-  if (!memoryHookInstalled) {
-    memoryHookInstalled = true;
-    onMemoryChange((cp) => {
-      try {
-        indexMemoryCheckpoint(cp);
-      } catch (err) {
-        console.warn('[search-index] 工作记忆索引失败：', errorMessage(err));
+    } catch (err) {
+      console.warn('[memory-index] 会话变更同步失败：', errorMessage(err));
+    }
+  });
+
+  onSessionDrop((sessionId) => {
+    try {
+      removeSessionCascade(sessionId);
+      deleteFeedbackForSession(sessionId);
+      invalidateEntityDictionary();
+    } catch (err) {
+      console.warn('[memory-index] 会话淘汰清理失败：', errorMessage(err));
+    }
+  });
+
+  onSurfaceChange((evt) => {
+    try {
+      if (evt.type === 'surface_upsert') {
+        const sf = evt.surface;
+        if (!sf || !sf.sessionId || !sf.anchorNodeId) return;
+        if (sf.status === 'active') {
+          saveBlockAttachment({
+            id: `att-sf-${sf.id}`,
+            sessionId: sf.sessionId,
+            blockId: sf.anchorNodeId,
+            kind: 'surface',
+            title: String(sf.title || '工作台快照').slice(0, 140),
+            payload: {
+              surfaceId: sf.id,
+              title: sf.title || '',
+              revision: sf.revision ?? 0,
+              data: sf.data ?? null,
+              computed: sf.computed ?? null,
+            },
+            createdAt: Date.parse(String(sf.updatedAt || '')) || Date.now(),
+          });
+        }
       }
-    });
-  }
-  try {
-    backfillSearchIndex({ forceRebuild: false });
-  } catch (err) {
-    console.warn('[search-index] 启动补建索引失败：', errorMessage(err));
-  }
+    } catch (err) {
+      console.warn('[memory-index] 工作台附件同步失败：', errorMessage(err));
+    }
+  });
+
+  backfillSearchIndex();
 }

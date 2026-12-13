@@ -70,7 +70,7 @@ export function hasMemoryContent(m: WorkingMemory | null | undefined): boolean {
   );
 }
 
-/** 将结构化工作记忆编译为确定性文本块（位置与格式稳定，利于 DeepSeek 前缀缓存命中） */
+/** 将结构化工作记忆编译为确定性文本块（位置与格式稳定，利于 LLM 前缀缓存命中） */
 export function formatWorkingMemoryForPrompt(m: WorkingMemory, opts?: { title?: string }): string {
   if (!hasMemoryContent(m)) return '';
   const lines: string[] = [

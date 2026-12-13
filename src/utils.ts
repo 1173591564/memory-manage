@@ -1,38 +1,94 @@
 /**
- * Internal shared pure helpers for memory-manage (zero dependencies, zero side effects).
+ * Internal shared pure helpers for memory-manage v2 (zero dependencies, zero side effects).
  */
-import type { BlockDetailKind } from './types.js';
+import type { AttachmentKind } from './types.js';
 
 export const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,160}$/;
 
-const EVOLUTION_QUERY_RE =
-  /(?:最初|原本|本来|之前为什么|曾经为什么|以前为什么|怎么变|如何演变|怎么演变|演变过程|变化过程|前后变化|改变.*原因|态度变化|偏好变化|为什么改|为何改|以前[喜欢讨厌用吃喝住]|曾经[喜欢讨厌用吃喝住])|\b(?:initially|originally|used\s+to|previously|reason(?:s)?\s+(?:behind|for)\s+(?:previous\s+)?(?:update|change|shift)|why\s+(?:did|have)\s+i\s+(?:change|stop|quit|switch|update)|how\s+(?:has|have|did)\s+my\b.{0,48}\b(?:evolv\w*|chang\w*|shift\w*)|before\s+i\s+(?:switched|changed|updated|moved|stopped)|preference\s+evolution|changed\s+my\s+mind)\b/i;
-
-/** 检测问句是否在追问“历史演变/最初立场/改变原因”（此类问句需豁免 superseded 压制，保留旧版本链路） */
-export function isEvolutionQuery(query: string): boolean {
-  return EVOLUTION_QUERY_RE.test(String(query || ''));
-}
-
-export const VALID_DETAIL_KINDS: ReadonlySet<BlockDetailKind> = new Set<BlockDetailKind>([
+export const VALID_ATTACHMENT_KINDS: ReadonlySet<AttachmentKind> = new Set<AttachmentKind>([
+  'tool_output',
+  'mcp_output',
   'web_search',
-  'tool_call',
-  'mcp_tool',
-  'attachment',
+  'file',
   'surface',
-  'reasoning',
 ]);
+
+/** Normalize both v2 AttachmentKind values and legacy v1 BlockDetailKind aliases. */
+export function normalizeAttachmentKind(raw: unknown): AttachmentKind {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'tool_output' || s === 'tool_call') return 'tool_output';
+  if (s === 'mcp_output' || s === 'mcp_tool') return 'mcp_output';
+  if (s === 'web_search') return 'web_search';
+  if (s === 'file' || s === 'attachment') return 'file';
+  if (s === 'surface') return 'surface';
+  return 'tool_output';
+}
 
 export function isLocalUrl(url: string): boolean {
   return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|host\.docker\.internal)(:\d+)?(\/|$)/i.test(url);
 }
 
-export function isDeepSeekModel(model: string): boolean {
-  return /^deepseek/i.test(String(model || '').trim());
+export const DEFAULT_FAST_LLM_MODEL = 'gpt-4o-mini';
+
+export function resolveFastModel(envOverride: string | undefined, cfgFastModel?: string): string {
+  return String(envOverride || '').trim() || String(cfgFastModel || '').trim() || DEFAULT_FAST_LLM_MODEL;
 }
 
+export function applyNoThinkingFlag(reqBody: Record<string, unknown>, disableThinking?: boolean): void {
+  if (disableThinking === true) {
+    reqBody.thinking = { type: 'disabled' };
+  }
+}
+
+export function isOpenCodeUrl(url: string): boolean {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'opencode.ai' || host.endsWith('.opencode.ai');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build OpenAI-compatible provider HTTP headers.
+ * Merges `extraHeaders` and automatically attaches a stable `x-opencode-session` header
+ * when targeting OpenCode Go/Zen (`opencode.ai`), which requires it for session routing & KV cache.
+ */
+export function buildProviderHeaders(opts: {
+  baseUrl?: string;
+  apiKey?: string;
+  extraHeaders?: Record<string, string>;
+  sessionId?: string | null;
+}): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
+  if (opts.extraHeaders) {
+    for (const [k, v] of Object.entries(opts.extraHeaders)) {
+      if (k && typeof v === 'string' && v.trim()) headers[k] = v;
+    }
+  }
+  if (opts.baseUrl && isOpenCodeUrl(opts.baseUrl)) {
+    const hasSessionHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'x-opencode-session');
+    if (!hasSessionHeader) {
+      const raw = String(opts.sessionId || '').trim().replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+      headers['x-opencode-session'] = raw ? (raw.startsWith('ses_') ? raw : `ses_${raw}`) : 'ses_memory_manage';
+    }
+  }
+  return headers;
+}
+
+let warnedMissingBaseUrl = false;
+
 export function resolveEndpointUrl(baseUrl: string, suffix: string, alreadyEndsRe?: RegExp): string {
-  const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
-  if (!clean) return '';
+  const clean = String(baseUrl || process.env.OPENAI_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!clean) {
+    if (!warnedMissingBaseUrl) {
+      warnedMissingBaseUrl = true;
+      console.warn('[memory-manage] 未配置 baseUrl 且未设置 OPENAI_BASE_URL，已跳过外部模型请求。');
+    }
+    return '';
+  }
   if (alreadyEndsRe && alreadyEndsRe.test(clean)) return clean;
   return `${clean}/${suffix.replace(/^\/+/, '')}`;
 }
@@ -59,4 +115,12 @@ export function extractJsonObject(text: string): Record<string, unknown> | null 
     } catch { /* ignore */ }
   }
   return null;
+}
+
+export function normalizeEntityName(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^[\s"'`“”‘’()（）[\]【】<>《》.,，。:：;；/\\|+-]+|[\s"'`“”‘’()（）[\]【】<>《》.,，。:：;；/\\|+-]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
 }
