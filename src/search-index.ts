@@ -439,6 +439,7 @@ export async function runVectorBackfillPass(opts?: {
 
   backfillRunning = true;
   let embedded = 0;
+  let remainingAfter = 0;
   const batchSize = Math.max(4, Math.min(64, opts?.batchSize ?? 32));
   const maxPerPass = opts?.drainAll ? 100_000 : 128;
 
@@ -532,14 +533,18 @@ export async function runVectorBackfillPass(opts?: {
       if (!opts?.drainAll && embedded >= maxPerPass) break;
     }
 
-    const remaining = countPendingVectors();
-    if (remaining > 0 && !opts?.drainAll) scheduleVectorBackfill(1500);
-    return { embedded, remaining };
+    remainingAfter = countPendingVectors();
+    return { embedded, remaining: remainingAfter };
   } catch (err) {
     console.warn('[memory-index] 后台向量回填失败：', errorMessage(err));
-    return { embedded, remaining: countPendingVectors() };
+    remainingAfter = countPendingVectors();
+    return { embedded, remaining: remainingAfter };
   } finally {
     backfillRunning = false;
+    // Reset backfillRunning BEFORE rescheduling so the self-continuation isn't dropped by the re-entrancy guard.
+    if (embedded > 0 && remainingAfter > 0 && !opts?.drainAll) {
+      scheduleVectorBackfill(1500);
+    }
   }
 }
 
